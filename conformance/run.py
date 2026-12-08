@@ -6,6 +6,7 @@ import datetime as dt
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -153,15 +154,16 @@ def start_mock(scenario):
     return srv, mock
 
 
-# ------------------------------------------------------------------ exclusive lock (like Outlook's)
-def lock_file(path):
+# ------------------------------------------------------------------ write handle on the PST
+# lock=True: no sharing. lock="outlook": read+write sharing, as Outlook opens a PST it has loaded.
+def lock_file(path, share=0):
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.restype = wintypes.HANDLE
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    h = k.CreateFileW(path, 0x80000000 | 0x40000000, 0, None, 3, 0x80, None)
+    h = k.CreateFileW(path, 0x80000000 | 0x40000000, share, None, 3, 0x80, None)
     if h == wintypes.HANDLE(-1).value:
         raise OSError("could not lock")
     return k, h
@@ -209,7 +211,8 @@ def run_case(shell, name):
     if os.path.exists(os.path.join(d, "input.pst")) and not case.get("lock"):
         with open(os.path.join(d, "input.pst"), "rb") as fh:
             pst_before = (os.path.getmtime(os.path.join(d, "input.pst")), hash(fh.read()))
-    lock = lock_file(os.path.join(d, "input.pst")) if case.get("lock") else None
+    lock = (lock_file(os.path.join(d, "input.pst"), 3 if case["lock"] == "outlook" else 0)
+            if case.get("lock") else None)
     denied = False
     if case.get("deny_read"):
         subprocess.run(["icacls", os.path.join(d, "input.pst"), "/deny", f"{os.environ['USERNAME']}:(R)"],
@@ -298,6 +301,9 @@ def check_json(j, e, d):
         for w in words:
             if not any(w.lower() in m.lower() for m in msgs):
                 fails.append(f"{c} message lacks {w!r}: {msgs}")
+    for f in j.get("findings", []):
+        if re.search(r"\b0 unreadable", f.get("message", "")):
+            fails.append(f"{f.get('code')} message says '0 unreadable': {f['message']!r}")
     sev = {"error": 0, "warning": 1, "info": 2}
     order = [sev.get(f.get("severity"), 9) for f in j.get("findings", [])]
     if order != sorted(order):

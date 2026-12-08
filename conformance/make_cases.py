@@ -349,6 +349,8 @@ def main():
     p = base_pst(1)
     write_case("locked", p, expect={"verdict": "action", "findings": ["PST_LOCKED"],
                                     "finding_text": {"PST_LOCKED": ["Close Outlook"]}}, exit=2, lock=True)
+    write_case("locked_like_outlook", p, expect={"verdict": "action", "findings": ["PST_LOCKED"],
+                                                 "finding_text": {"PST_LOCKED": ["Close Outlook"]}}, exit=2, lock="outlook")
 
     p = g.Pst("Top", crypt=1)
     p.ipm.add(g.Message("At the top", T(2020, 2, 2), msg_id="<top@x>"))

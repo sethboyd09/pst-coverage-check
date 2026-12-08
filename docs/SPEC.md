@@ -38,7 +38,7 @@ PstCoverageCheck.ps1 -Pst FILE [-Json] [-Mailbox [-Tenant TEXT] [-MissingCsv FIL
 
 Follow [MS-PST]. Requirements:
 
-- **Open read-only** with `FileShare.ReadWrite`. A sharing violation (Outlook has it open) → `PST_LOCKED`: "Outlook has this file open. Close Outlook, or remove the file from Outlook's folder list, and run again." Access denied → `PST_NO_ACCESS` ("You don't have permission to read this file"). Both exit 2.
+- **Open read-only** with `FileShare.Read`, so that the open fails while any other process holds the file open for writing. Outlook opens its PSTs with read and write sharing, so a `FileShare.ReadWrite` open succeeds against a PST Outlook is using and reads a half-flushed file (seen on a real export: 0 items). Never retry with `FileShare.ReadWrite`. A sharing violation → `PST_LOCKED`: "Outlook has this file open. Close Outlook, or remove the file from Outlook's folder list, and run again." Access denied → `PST_NO_ACCESS` ("You don't have permission to read this file"). Both exit 2.
 - **Header:** magic `!BDN`, `wMagicClient` `SM`. Check `wVer` before the CRCs. `wVer` 23 is Unicode PST (what every supported Outlook writes). 14 or 15 is ANSI → `PST_UNSUPPORTED` ("ANSI PST from Outlook 2002 or older is not supported"). 36 (4K pages, OST format) and 37, or `bCryptMethod` 0x10 (Windows Information Protection) → `PST_UNSUPPORTED` naming the reason. Anything else, or a bad magic, → `NOT_A_PST`. Check the header CRC (`dwCRCPartial`); a mismatch is `PST_DAMAGED`.
 - **Encryption:** `bCryptMethod` 0 (none), 1 (permute) and 2 (cyclic) are all supported.
 - **NDB:** NBT and BBT B-trees of any depth; data blocks, XBLOCK and XXBLOCK; subnode trees (SLBLOCK, SIBLOCK). Verify each block's trailer CRC (computed over the stored, still-encoded bytes) and `bid`. Encoding applies only to data blocks (BID internal bit 0x2 clear); XBLOCK, XXBLOCK, SLBLOCK and SIBLOCK are never encoded. The cyclic key is the low 32 bits of the block's BID.
@@ -110,7 +110,7 @@ OAuth 2.0 device code flow, with no app registration needed:
 | `PST_LOCKED` | error | sharing violation on open | `Close Outlook` |
 | `PST_NO_ACCESS` | error | access denied on open | `permission` |
 | `PST_LIMIT` | error | a work or memory limit stopped the scan | that the counts are incomplete |
-| `PST_DAMAGED` | error | header CRC bad, or one or more unreadable items | the number of unreadable items, and `scanpst` (Inbox Repair Tool) as the fix, run on a copy |
+| `PST_DAMAGED` | error | header CRC bad, a folder or B-tree that cannot be read, or one or more unreadable items | what failed: the number of unreadable items when there are some, otherwise the structure that failed (for example "the folder tree could not be read"); never "0 unreadable items". Then `scanpst` (Inbox Repair Tool) as the fix, run on a copy |
 | `MISSING_MAIL` | error | `-Mailbox` and missing > 0 | the count, and the oldest and newest missing date |
 | `CACHED_EXPORT_LIKELY` | warning | `-Mailbox`, missing > 0, and every missing message is older than the oldest mail item in the PST | `cached`, and the advice: in Outlook, Account Settings → change "Download email for the past" to All, wait for sync, export again |
 | `MAILBOX_CHANGED` | warning | a folder changed while being listed | the folder path |

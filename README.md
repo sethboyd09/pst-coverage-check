@@ -92,7 +92,7 @@ Usage and Graph failures produce a fixed `Error:` line on stderr and no report o
 
 Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST (including version 36/37), Windows Information Protection protected PST, unknown encryption methods, `.olm`, shared mailboxes, Exchange Online Archive, and a separate calendar/contact/task comparison are outside its scope. Missing, unexpected or malformed property values are treated as absent, including oversized display-only sender fields; invalid or post-year-9000 dates appear as unknown. Sender addresses prefer the SMTP property, falling back to the legacy sender address. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
 
-The reader streams disk blocks and keeps matching metadata in memory. Its design targets 50 GB files and 500,000 messages; performance has not yet been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 134,217,728 retained text characters. Decoded blocks have a work budget of 16 times the file size plus 256 MB; shared blocks count on every read. Work or memory ceilings stop the scan with `PST_LIMIT`, exit 2, and partial counts that can still be compared. Graph pages are processed as they arrive, retaining only matching and report metadata. The Graph listing also has depth, page, folder, item, and response-size limits.
+The reader streams disk blocks and keeps matching metadata in memory. Its design targets 50 GB files and 500,000 messages. Measured: a 3.1 GB PST with 37,456 items scans in about 5 seconds with a peak of about 160 MB of memory; larger files have not been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 134,217,728 retained text characters. Decoded blocks have a work budget of 16 times the file size plus 256 MB; shared blocks count on every read. Work or memory ceilings stop the scan with `PST_LIMIT`, exit 2, and partial counts that can still be compared. Graph pages are processed as they arrive, retaining only matching and report metadata. The Graph listing also has depth, page, folder, item, and response-size limits.
 
 PST contents are never uploaded. Offline checks make no network requests. Mailbox checks send authentication requests to Microsoft sign-in and GET requests to Microsoft Graph; they never send PST subjects, senders, dates, IDs, or file paths. Reports and CSVs contain private metadata: store and share them accordingly. See [SECURITY.md](SECURITY.md) for details.
 
@@ -100,4 +100,20 @@ For contributors, dot-sourcing the script loads its functions without starting a
 
 ## Tested with
 
-TBD by Claude
+| What | Versions | How |
+|---|---|---|
+| Windows PowerShell | 5.1 | unit tests, conformance suite, real PSTs (locally and in CI) |
+| PowerShell | 7.7 locally; the runner's PowerShell 7 in CI | unit tests, conformance suite, real PSTs |
+| Windows | 11 (x64 locally); Windows 11 Arm, Server 2025 and Server 2022 in CI | all of the above |
+| Outlook | classic Outlook for Microsoft 365, Current Channel (build 16.0.20625.20174, x64) | real PSTs |
+
+Real files, December 2026:
+
+- A 3.1 GB PST of 37,456 items exported with Outlook's Import/Export wizard from an IMAP mailbox. Per-folder item counts and message classes matched Outlook's own counts exactly. The file was unchanged afterwards (SHA-256 checked).
+- The same PST after Outlook had opened and browsed it. Outlook rewrites large folders' contents tables, with values that an earlier build misread; this build reads it with the same counts.
+- The same PST while Outlook still had it open: `PST_LOCKED`.
+- An ANSI (Outlook 97-2002 format) PST written by Outlook: `PST_UNSUPPORTED`.
+
+Outlook 2016, 2019, 2021 and 2024 write the same Unicode PST format (version 23) as Microsoft 365 but were not tested directly. The mailbox comparison (`-Mailbox`) is covered by the conformance suite's mock Microsoft Graph server; it has not yet been run against a real Microsoft 365 or Outlook.com mailbox.
+
+Conformance suite: 44 cases written independently of the reader from the public [MS-PST] specification, covering all three encodings, deep B-trees, multi-block heaps, subnode trees, damaged and hostile files, a 20,000-message file, and Graph paging, throttling and failures.

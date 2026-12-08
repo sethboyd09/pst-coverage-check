@@ -8,13 +8,13 @@ It opens the PST read-only. It needs no Outlook installation, modules, administr
 
 ## Download and run
 
-Use Windows PowerShell 5.1 or PowerShell 7.4 or later on Windows 10 22H2 or Windows 11. Download `PstCoverageCheck.ps1` from this project's published release. The following single line asks for the published script's raw download URL and your PST path, downloads the script into the current folder, and runs it:
+Use Windows PowerShell 5.1 or PowerShell 7.4 or later on Windows 10 22H2 or Windows 11. Download `PstCoverageCheck.ps1` from the [latest release](https://github.com/sethboyd09/pst-coverage-check/releases/latest), or run this line in PowerShell. It downloads the script into the current folder, asks for your PST path, and checks it:
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing -Uri (Read-Host 'Published PstCoverageCheck.ps1 download URL') -OutFile .\PstCoverageCheck.ps1; if ($?) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\PstCoverageCheck.ps1 -Pst (Read-Host 'PST path') }
+Invoke-WebRequest -UseBasicParsing https://github.com/sethboyd09/pst-coverage-check/releases/download/v0.1.0/PstCoverageCheck.ps1 -OutFile .\PstCoverageCheck.ps1; if ($?) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\PstCoverageCheck.ps1 -Pst (Read-Host 'PST path') }
 ```
 
-The repository has no publishing URL configured yet; use the URL supplied by the project maintainer. Review downloaded scripts before running them. The download command writes the script itself; checking a PST writes nothing unless you request a CSV.
+Review downloaded scripts before running them. The download writes the script itself; checking a PST writes nothing unless you ask for a CSV.
 
 ## Examples
 

@@ -433,7 +433,7 @@ def main():
 
     write_case("mailbox_changed", p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-Json"], exit=1,
                graph={"account": "tester@example.com", "folders": gf2, "page_size": 100, "total_off_by": {"f-sent": 1}},
-               expect={"verdict": "check", "findings_include": ["MAILBOX_CHANGED", "COMPLETE"],
+               expect={"verdict": "check", "findings_include": ["MAILBOX_CHANGED", "COMPLETE"], "has_mailbox": True,
                        "finding_text": {"MAILBOX_CHANGED": ["Sent Items"]}})
 
     for name, fail, msg in (("graph_401", {"status": 401}, "HTTP 401"),

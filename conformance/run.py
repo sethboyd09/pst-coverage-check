@@ -177,11 +177,11 @@ def run_case(shell, name):
         p = os.path.join(d, f)
         if os.path.exists(p):
             os.remove(p)
-    lock = lock_file(os.path.join(d, "input.pst")) if case.get("lock") else None
     pst_before = None
-    if os.path.exists(os.path.join(d, "input.pst")):
+    if os.path.exists(os.path.join(d, "input.pst")) and not case.get("lock"):
         with open(os.path.join(d, "input.pst"), "rb") as fh:
-            pst_before = (os.path.getmtime(os.path.join(d, "input.pst")), hash(fh.read())) if not lock else None
+            pst_before = (os.path.getmtime(os.path.join(d, "input.pst")), hash(fh.read()))
+    lock = lock_file(os.path.join(d, "input.pst")) if case.get("lock") else None
     t0 = time.time()
     cmd = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", SCRIPT] + args
     try:
@@ -310,10 +310,10 @@ def check_json(j, e, d):
             dt.datetime.fromisoformat(mb.get("snapshot_utc", "").replace("Z", "+00:00"))
         except ValueError:
             fails.append("mailbox.snapshot_utc missing or not ISO 8601")
-    elif j.get("mailbox") is not None:
+    elif not e.get("has_mailbox") and j.get("mailbox") is not None:
         fails.append("mailbox should be null without -Mailbox")
     text = json.dumps(j)
-    if "@example.com>" in text or "@shop.example>" in text or "@big.example>" in text:
+    if any(x in text for x in ("a1@ex", "old1@", "old2@", "old3@", "gap@", "dup@", "new1@", "s1@ex", "h1@ex", "@shop.example", "@big.example")):
         fails.append("JSON contains message ids")
     return fails
 

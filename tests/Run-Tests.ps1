@@ -965,8 +965,7 @@ try {
             $f = @(Get-PstCcFindings $inv $null $null)
             Assert-Equal $f[0].code 'PST_DAMAGED'
             Assert-True (-not $f[0].message.Contains('0 unreadable items'))
-            Assert-True ($f[0].message -match 'header|folder tree|B-trees')
-            Assert-True ($f[0].message.Contains('scanpst')); Assert-True ($f[0].message.Contains('copy'))
+            Assert-True ($f[0].message -match 'header|folder tree|B-trees|folder under|top folder')            Assert-True ($f[0].message.Contains('scanpst')); Assert-True ($f[0].message.Contains('copy'))
         }
     }
     Test-Case 'unknown encryption is unsupported before CRC checking and names its hex value' {

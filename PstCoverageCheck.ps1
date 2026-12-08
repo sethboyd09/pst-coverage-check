@@ -541,6 +541,7 @@ namespace PstCc010 {
         }
         void DamageStructure(string reason) {
             result.Damaged=true;
+            if(result.DamageReasons.Contains(reason)) return;
             Retain(reason.Length);
             result.DamageReasons.Add(reason);
         }
@@ -600,7 +601,8 @@ namespace PstCc010 {
                     DamageStructure("the hierarchy of folder "+path+" could not be read"); return;
                 }
                 foreach(uint child in children) WalkFolder(child,top ? "" : path,depth+1,false);
-            } catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(null); }
+            } catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; }
+            catch { DamageStructure(top ? "the top folder could not be read" : "a folder under "+(parent.Length==0 ? "the top folder" : parent)+" could not be read"); }
         }
         Inventory Scan() {
             try {

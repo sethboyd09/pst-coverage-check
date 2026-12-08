@@ -128,3 +128,27 @@ Consulted the parent AGENTS.md, vault map, working rules, development-log tail a
 Final checks: `git diff --check` passed; `git diff --name-only -- docs/SPEC.md conformance/` returned no paths. Removed all temporary C# sources/binaries and their empty directory. The initial compiler invocation did not resolve forward-slash source paths; compiling from the review directory corrected it. Recursive cleanup was rejected by automatic review, so cleanup used the five exact known file paths followed by removal of the empty directory.
 
 **Commit blocked by the sandbox.** Both staging the five changed files and the requested `git -c user.name="Codex (OpenAI)" -c user.email=noreply@openai.com commit -m "Fix Round 3 PST damage reporting, output streams and sign-in retries"` failed with permission denied creating `.git/index.lock`. Repository metadata is read-only in this session, and escalation is unavailable. All five Round 3 files remain modified and uncommitted; no commit was created.
+
+## Round 4
+
+Author: **Codex (OpenAI)**, 2026-12-08. The Owner reports Round 3 passed 77/77 unit tests and 43/43 conformance on Windows PowerShell 5.1, with working in-session capture and a fresh 3.1 GB Outlook export matching Outlook's counts. The Owner also supplies Claude's diagnosis of lost Inbox and Important contents after Outlook rewrote their tables: a widened subnode NID contained `0x00033705_0000003F`, and the reader compared all 64 bits. These are supplied results and diagnosis, not runs performed here. Read `git diff HEAD~1 -- docs/SPEC.md conformance/`, then the spec's new "NIDs are 32 bits" rule. No edits to `docs/SPEC.md` or `conformance/`.
+
+Implemented:
+
+- `Reader.Find` reads the low DWORD of NBTENTRY `nid` and NBT BTENTRY `btkey` for key ordering, child selection and leaf equality at every depth. NBT lookups originate from `GetNode(uint nid)`. The shared BBT traversal still reads and compares its full 64-bit BID keys.
+- `Reader.Subnode` reads SLENTRY and SIENTRY keys as `uint`, including ordering and child selection; leaf equality also compares only the low DWORD. Entry strides and the 64-bit data/subnode BIDs are preserved.
+- Audited the complete reader's `U64` calls, `ulong` values and validation conditions. All other 64-bit values represent BIDs, BREF offsets, file length or safe size arithmetic. Other NIDs, HNIDs, row IDs and folder/message identity sets already use 32 bits. There were no separate zero-value checks on `dwPadding`, `wPadding`, reserved fields or unused bytes to remove. The widened-NID comparisons were the implicit checks on unused high DWORDs. CRC, size, signature/type, real key ordering, cycle and resource checks remain.
+
+Added nine unit cases (86 total expected, execution pending) with independent in-memory fixture builders:
+
+- SLENTRY junk alone, SIENTRY junk alone, and both together. High DWORDs descend while low DWORDs ascend; branch junk differs from leaf junk. Tests read a contents-table row matrix from the first leaf and sender, ID and subject values spanning both leaves, checking item counts and actual metadata. Subnode block `dwPadding` is also nonzero.
+- NBTENTRY junk in flat and indexed trees, NBT BTENTRY junk alone, and junk in both levels together. A split NBT forces reads of both leaf pages, with descending high DWORDs including bit 63.
+- Flat and indexed BBTs whose distinct BIDs all have the same low DWORD, verifying full-width key ordering, lookup, equality, node data references and block trailer BID comparisons.
+- Nonzero header/ROOT padding and reserved fields, NBTENTRY/BBTENTRY padding, page padding, unused page bytes and block alignment bytes, with required CRCs recomputed.
+- Duplicate and descending low DWORDs in NBT and subnode keys still produce damage, preserving the meaningful ordering check.
+
+Validation here is static review only: `git diff --check` passed, and `git diff --name-only -- docs/SPEC.md conformance/` returned no paths. No PowerShell, Python, compiler, unit test, conformance, performance or real-PST execution was performed, per the Owner's instruction that Claude runs everything. Claude should run the full unit suite and all 44 conformance cases, especially `deep_subnode_nid_junk` (expected 302 items and an ok verdict), then rescan the Outlook-opened PST that exposed the loss. The new code uses C# 5 syntax and existing PS 5.1/StrictMode 2 test patterns; runtime compatibility remains for Claude to verify.
+
+Consulted the parent AGENTS.md, vault working rules/map, development-log tail and Top 50 Apps overview. Parent vault notes still mark Outlook as not started and are outside the managed writable root. This handoff records the task locally; vault log/project-note edits cannot be made here, and the Owner forbids the Python vault tidy. No plugins, sub-agents or external services were used.
+
+**Commit blocked by the sandbox.** Staging the three changed files and the requested `git -c user.name="Codex (OpenAI)" -c user.email=noreply@openai.com commit -m "Fix widened NID comparisons and add Round 4 PST regressions"` both failed with permission denied creating `.git/index.lock`. No commit was created. The three Round 4 files remain modified and uncommitted; escalation is unavailable.

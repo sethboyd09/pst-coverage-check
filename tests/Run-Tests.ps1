@@ -225,6 +225,111 @@ namespace PstCcTests010 {
    if(damage==8) Array.Resize(ref file,6000);
    return file;
   }
+  static void Page(byte[] file,int at,int type,ulong bid,int level,int size,int count) {
+   file[at+488]=(byte)count; file[at+489]=(byte)(488/size); file[at+490]=(byte)size; file[at+491]=(byte)level;
+   file[at+496]=file[at+497]=(byte)type; W64(file,at+504,bid); W32(file,at+500,Crc(file,at,496));
+  }
+  static ulong NidKey(uint nid,int index,bool junk) {
+   // Include the sign bit and descend as the actual NIDs ascend.
+   return (junk ? (0xffffffffUL-(ulong)index*0x20000000UL)<<32 : 0UL)|nid;
+  }
+  public static byte[] NbtNidJunk(bool indexed,bool leafJunk,bool indexJunk) {
+   byte[] file=Build(0,0); int nb=8192;
+   for(int j=0;j<5;j++) W64(file,nb+j*32,NidKey(BitConverter.ToUInt32(file,nb+j*32),j,leafJunk));
+   if(indexed) {
+    // Two leaf pages, reached through NBT BTENTRY keys with independent junk.
+    Buffer.BlockCopy(file,nb,file,9216,3*32); Buffer.BlockCopy(file,nb+3*32,file,9728,2*32);
+    Page(file,9216,0x81,3,0,32,3); Page(file,9728,0x81,4,0,32,2); Array.Clear(file,nb,512);
+    W64(file,nb,NidKey(0x21,0,indexJunk)); W64(file,nb+8,3); W64(file,nb+16,9216);
+    W64(file,nb+24,NidKey(0x802e,1,indexJunk)); W64(file,nb+32,4); W64(file,nb+40,9728);
+    Page(file,nb,0x81,1,1,24,2);
+   } else Page(file,nb,0x81,1,0,32,5);
+   return file;
+  }
+  static void RefreshBlock(byte[] file,int index) {
+   int rec=8704+index*24, at=(int)BitConverter.ToUInt64(file,rec+8), size=BitConverter.ToUInt16(file,rec+16);
+   int full=(size+79)/64*64; W32(file,at+full-12,Crc(file,at,size));
+  }
+  static void AddBlock(byte[] file,ref int at,int index,ulong bid,byte[] data) {
+   int full=(data.Length+79)/64*64, rec=8704+index*24;
+   Buffer.BlockCopy(data,0,file,at,data.Length); W16(file,at+full-16,data.Length);
+   W32(file,at+full-12,Crc(data,0,data.Length)); W64(file,at+full-8,bid);
+   W64(file,rec,bid); W64(file,rec+8,(ulong)at); W16(file,rec+16,data.Length); at+=full;
+  }
+  static byte[] SubEntries(bool index,int first,int count,bool junk) {
+   int size=index ? 16 : 24; byte[] data=new byte[8+count*size];
+   data[0]=2; data[1]=(byte)(index ? 1 : 0); W16(data,2,count); W32(data,4,0xa5a5a5a5); // dwPadding is ignored.
+   for(int j=0;j<count;j++) {
+    int n=index ? j*2 : first+j;
+    ulong key=NidKey((uint)(0x3f+n*32),n,junk);
+    if(index && junk) key &= 0x7fffffffffffffffUL; // Branch junk differs from leaf junk.
+    W64(data,8+j*size,key);
+    W64(data,16+j*size,(ulong)(index ? 42+j*4 : 24+n*4));
+   }
+   return data;
+  }
+  public static byte[] SubnodeNidJunk(bool indexed,bool leafJunk,bool indexJunk) {
+   byte[] file=Build(0,0); Array.Resize(ref file,16384); int at=12288, count=5;
+   byte[] matrix=new byte[5]; W32(matrix,0,0x200004); matrix[4]=128;
+   byte[][] data={matrix,Encoding.Unicode.GetBytes("Sender"),Encoding.Unicode.GetBytes("<subnode@x>"),Encoding.Unicode.GetBytes("Subnode subject")};
+   for(int j=0;j<data.Length;j++) AddBlock(file,ref at,count++,(ulong)(24+j*4),data[j]);
+   AddBlock(file,ref at,count++,42,SubEntries(false,0,indexed ? 2 : 4,leafJunk));
+   if(indexed) {
+    AddBlock(file,ref at,count++,46,SubEntries(false,2,2,leafJunk));
+    AddBlock(file,ref at,count++,50,SubEntries(true,0,2,indexJunk));
+   }
+   ulong root=indexed ? 50UL : 42UL;
+   // Contents reads the first leaf; subject and id read the second; sender reads the first.
+   int contents=(int)BitConverter.ToUInt64(file,8704+3*24+8);
+   W32(file,contents+12+14,0x3f); W64(file,8192+3*32+16,root); RefreshBlock(file,3);
+   int msg=(int)BitConverter.ToUInt64(file,8704+4*24+8), pm=BitConverter.ToUInt16(file,msg);
+   int records=BitConverter.ToUInt16(file,msg+pm+4+9*2);
+   W32(file,msg+records+1*8+4,0x9f); W32(file,msg+records+3*8+4,0x5f); W32(file,msg+records+7*8+4,0x7f);
+   W64(file,8192+4*32+16,root); RefreshBlock(file,4);
+   Page(file,8192,0x81,1,0,32,5); Page(file,8704,0x80,2,0,24,count);
+   W64(file,0xb8,(ulong)file.Length); W32(file,4,Crc(file,8,471)); return file;
+  }
+  public static byte[] HighBids(bool indexed) {
+   byte[] file=Build(0,0); int bb=8704;
+   for(int j=0;j<5;j++) {
+    // Every BID has the SAME low DWORD; only the high DWORD distinguishes blocks.
+    ulong bid=((ulong)(j+1)<<32)|4UL; int rec=bb+j*24;
+    int at=(int)BitConverter.ToUInt64(file,rec+8), size=BitConverter.ToUInt16(file,rec+16);
+    W64(file,rec,bid); W64(file,8192+j*32+8,bid); W64(file,at+(size+79)/64*64-8,bid);
+   }
+   if(indexed) {
+    Buffer.BlockCopy(file,bb,file,9216,3*24); Buffer.BlockCopy(file,bb+3*24,file,9728,2*24);
+    Page(file,9216,0x80,3,0,24,3); Page(file,9728,0x80,4,0,24,2); Array.Clear(file,bb,512);
+    W64(file,bb,(1UL<<32)|4UL); W64(file,bb+8,3); W64(file,bb+16,9216);
+    W64(file,bb+24,(4UL<<32)|4UL); W64(file,bb+32,4); W64(file,bb+40,9728);
+    Page(file,bb,0x80,2,1,24,2);
+   } else Page(file,bb,0x80,2,0,24,5);
+   Page(file,8192,0x81,1,0,32,5); return file;
+  }
+  public static byte[] PaddingJunk() {
+   byte[] file=Build(0,0);
+   W32(file,0xb4,0xa5a5a5a5); file[0xfd]=0xa5; W16(file,0xfe,0xa5a5); W16(file,0x202,0xa5a5);
+   for(int j=0;j<5;j++) {
+    W32(file,8192+j*32+28,0xa5a5a5a5); W32(file,8704+j*24+20,0xa5a5a5a5);
+    int at=(int)BitConverter.ToUInt64(file,8704+j*24+8), size=BitConverter.ToUInt16(file,8704+j*24+16);
+    for(int p=at+size;p<at+(size+79)/64*64-16;p++) file[p]=0xa5;
+   }
+   for(int p=8192+5*32;p<8192+488;p++) file[p]=0xa5;
+   for(int p=8704+5*24;p<8704+488;p++) file[p]=0xa5;
+   W32(file,8192+492,0xa5a5a5a5); W32(file,8704+492,0xa5a5a5a5);
+   Page(file,8192,0x81,1,0,32,5); Page(file,8704,0x80,2,0,24,5);
+   W32(file,4,Crc(file,8,471)); return file;
+  }
+  public static byte[] BadNidOrder(bool subnode,bool duplicate) {
+   byte[] file=subnode ? SubnodeNidJunk(false,true,false) : NbtNidJunk(false,true,false);
+   if(subnode) {
+    int at=(int)BitConverter.ToUInt64(file,8704+9*24+8);
+    W32(file,at+8+24,duplicate ? 0x3fU : 0x1fU); RefreshBlock(file,9);
+   } else {
+    W32(file,8192+32,duplicate ? 0x21U : 1U); Page(file,8192,0x81,1,0,32,5);
+   }
+   return file;
+  }
   public static byte[] OversizedSender(ushort tag) {
    byte[] file=Build(0,0,17); Array.Resize(ref file,2097152);
    int nb=8192, bb=8704;
@@ -790,6 +895,68 @@ try {
             $inv = [PstCc010.Reader]::ScanFile($pstPath)
             Assert-Equal $inv.Error ''; Assert-Equal $inv.Items 1
         } finally { $handle.Dispose() }
+    }
+    Test-Case 'SLENTRY ignores descending high NID bits for table matrices and message properties' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::SubnodeNidJunk($false, $true, $false))
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.MailItems 1; Assert-Equal $inv.Unreadable 0
+        Assert-Equal $inv.Mail[0].Subject 'Subnode subject'; Assert-Equal $inv.Mail[0].Id '<subnode@x>'
+        Assert-Equal $inv.Mail[0].From 'Sender'; Assert-Equal $inv.Folders[0].Path '(top)'
+    }
+    Test-Case 'SIENTRY ignores descending high NID bits when choosing either SLBLOCK' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::SubnodeNidJunk($true, $false, $true))
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.MailItems 1; Assert-Equal $inv.Unreadable 0
+        Assert-Equal $inv.Mail[0].Subject 'Subnode subject'; Assert-Equal $inv.Mail[0].Id '<subnode@x>'
+        Assert-Equal $inv.Mail[0].From 'Sender'
+    }
+    Test-Case 'SLENTRY and SIENTRY tolerate independent descending junk together' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::SubnodeNidJunk($true, $true, $true))
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.MailItems 1; Assert-Equal $inv.Unreadable 0
+        Assert-Equal $inv.Mail[0].Subject 'Subnode subject'; Assert-Equal $inv.Mail[0].Id '<subnode@x>'
+        Assert-Equal $inv.Mail[0].From 'Sender'
+    }
+    Test-Case 'NBTENTRY ignores descending high NID bits in flat and indexed NBTs' {
+        foreach ($indexed in @($false, $true)) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::NbtNidJunk($indexed, $true, $false))
+            Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+            Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-Equal $inv.DisplayName 'Tiny'
+            Assert-Equal $inv.Mail[0].Subject 'Test mail'; Assert-Equal $inv.Mail[0].Id '<a@b>'
+        }
+    }
+    Test-Case 'NBT BTENTRY ignores descending high NID bits when selecting either leaf page' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::NbtNidJunk($true, $false, $true))
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-Equal $inv.DisplayName 'Tiny'
+        Assert-Equal $inv.Mail[0].Subject 'Test mail'; Assert-Equal $inv.Mail[0].Id '<a@b>'
+    }
+    Test-Case 'NBT leaf entries and branch keys tolerate independent descending junk together' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::NbtNidJunk($true, $true, $true))
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-Equal $inv.DisplayName 'Tiny'
+        Assert-Equal $inv.Mail[0].Subject 'Test mail'; Assert-Equal $inv.Mail[0].Id '<a@b>'
+    }
+    Test-Case 'BBT leaf and branch keys and block BIDs retain distinct high DWORDs' {
+        foreach ($indexed in @($false, $true)) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::HighBids($indexed))
+            Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+            Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0
+            Assert-Equal $inv.Mail[0].Subject 'Test mail'; Assert-Equal $inv.Mail[0].Id '<a@b>'
+        }
+    }
+    Test-Case 'header, NBT, BBT and page reserved fields and unused bytes are ignored' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::PaddingJunk())
+        Assert-Equal $inv.Error ''; Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+        Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-Equal $inv.Mail[0].Subject 'Test mail'
+    }
+    Test-Case 'duplicate or descending low NID bits still damage NBT and subnode trees' {
+        foreach ($subnode in @($false, $true)) {
+            foreach ($duplicate in @($false, $true)) {
+                $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::BadNidOrder($subnode, $duplicate))
+                Assert-True $inv.Damaged; Assert-True (-not $inv.Limited); Assert-Equal $inv.Items 0
+            }
+        }
     }
     Test-Case 'structural damage names the failed structure instead of zero unreadable items' {
         foreach ($mode in @(2, 3, 6, 10)) {

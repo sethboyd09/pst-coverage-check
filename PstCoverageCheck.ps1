@@ -376,11 +376,13 @@ namespace PstCc010 {
                 Need(size==(level>0 ? 24 : (nbt ? 32 : 24)));
                 int chosen=-1; ulong prev=0;
                 for(int j=0;j<count;j++) {
-                    ulong k=U64(b,j*size); Need(j==0 || k>prev); prev=k;
+                    // NBT keys are widened NIDs: ignore their high DWORD at every level.
+                    // BBT keys are BIDs and retain all 64 bits.
+                    ulong k=nbt ? U32(b,j*size) : U64(b,j*size); Need(j==0 || k>prev); prev=k;
                     if(k<=key) chosen=j;
                 }
                 Need(chosen>=0); int p=chosen*size;
-                if(level==0) { Need(U64(b,p)==key); return Slice(b,p,size); }
+                if(level==0) { Need((nbt ? U32(b,p) : U64(b,p))==key); return Slice(b,p,size); }
                 bid=U64(b,p+8); at=U64(b,p+16); expected=level-1;
             }
             throw new InvalidDataException();
@@ -427,13 +429,14 @@ namespace PstCc010 {
                 Tick(); Need(bid!=0 && (bid&2)!=0 && seen.Add(bid&~1UL));
                 byte[] b=ReadBlock(GetBlock(bid)); Need(b.Length>=8 && b[0]==2 && b[1]<=1);
                 int size=b[1]==0 ? 24 : 16, count=U16(b,2), chosen=-1;
-                Need(count>0 && count<=(b.Length-8)/size); ulong prev=0;
+                Need(count>0 && count<=(b.Length-8)/size); uint prev=0;
                 for(int j=0;j<count;j++) {
-                    ulong k=U64(b,8+j*size); Need(j==0 || k>prev); prev=k;
+                    // Both SLENTRY and SIENTRY widen a 32-bit NID; the high DWORD is unused.
+                    uint k=U32(b,8+j*size); Need(j==0 || k>prev); prev=k;
                     if(k<=nid) chosen=j;
                 }
                 Need(chosen>=0); int p=8+chosen*size;
-                if(b[1]==0) { Need(U64(b,p)==nid); return new Node { Data=U64(b,p+8),Sub=U64(b,p+16) }; }
+                if(b[1]==0) { Need(U32(b,p)==nid); return new Node { Data=U64(b,p+8),Sub=U64(b,p+16) }; }
                 bid=U64(b,p+8);
             }
             throw new InvalidDataException();

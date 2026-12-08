@@ -1,0 +1,82 @@
+# Implementation handoff
+
+Implemented the v0.1 tool, offline tests, and end-user/security documentation. `docs/SPEC.md` and everything under `conformance/` were left unchanged. There is no configured git remote in this checkout and nothing was pushed.
+
+**Commit blocked by workspace permissions.** Both `git add` and the requested `git -c user.name="Codex (OpenAI)" -c user.email=noreply@openai.com commit -m "Implement PST coverage reader, mailbox comparison and offline tests"` failed with permission denied creating `.git/index.lock`. The managed filesystem grants `.git` read access only, and escalation is unavailable. All six new source/documentation files remain in the working directory, untracked; no commit was created. They can be staged and committed after the repository metadata is writable.
+
+## Source map
+
+| Location | What it implements |
+| --- | --- |
+| `PstCoverageCheck.ps1:1` | Process stdout UTF-8 without a BOM; manual argument binding rather than a PowerShell param block |
+| `PstCoverageCheck.ps1:5` | Guarded `Add-Type`, namespace `PstCc010`, C# 5 source embedded in the only required distribution file |
+| `PstCoverageCheck.ps1:42` | Indexed mailbox-wide matching: normalized IDs, duplicate queues, fallback preference/order, export buckets, and cached-export inference |
+| `PstCoverageCheck.ps1:115` | Read-only stream reader; byte-array entry point for unit tests |
+| `PstCoverageCheck.ps1:127` | Per-node block and per-property size ceilings |
+| `PstCoverageCheck.ps1:241` | File-size-based operation budget and item ceiling |
+| `PstCoverageCheck.ps1:301` | XBLOCK/XXBLOCK traversal with CRC-checked internal blocks, counts, totals, depth, and cycle checks |
+| `PstCoverageCheck.ps1:312` | SLBLOCK/SIBLOCK lookup within the containing node |
+| `PstCoverageCheck.ps1:329` | BTH traversal over heap allocations, with cycle/depth bounds |
+| `PstCoverageCheck.ps1:366` | Table row index plus heap/subnode row matrix; physical row order and whole-row block packing |
+| `PstCoverageCheck.ps1:409` | Aggregate retained-text budget, including distinct non-mail class names |
+| `PstCoverageCheck.ps1:413` | Per-message recovery, class filtering, dates through `FromFileTimeUtc`, required property reads, inventory updates only after successful reads |
+| `PstCoverageCheck.ps1:441` | IPM-subtree traversal, `(top)` handling, empty folders, search-folder exclusion, global folder cycle detection |
+| `PstCoverageCheck.ps1:505` | Filesystem path resolution |
+| `PstCoverageCheck.ps1:517` | Usage validation, dependencies, CSV preflight, literal-loopback Graph test hook |
+| `PstCoverageCheck.ps1:566` | Invariant local date formatting and Graph date parsing |
+| `PstCoverageCheck.ps1:610` | Injectable HTTP transport: HttpWebRequest, redirects disabled, timeouts, bounded JSON response reads, error-body suppression for Graph |
+| `PstCoverageCheck.ps1:654` | Graph context with injectable transport and sleep functions; tokens retained only in memory |
+| `PstCoverageCheck.ps1:686` | Device-code flow, pending/slow-down handling, service expiry capped at 15 minutes |
+| `PstCoverageCheck.ps1:721` | Pagination URL origin, resource, and metadata-selection restrictions |
+| `PstCoverageCheck.ps1:755` | Eight throttling retries, three other-server retries, and at most one token refresh per listing request |
+| `PstCoverageCheck.ps1:787` | Paginated values with repeated-link and page/item bounds |
+| `PstCoverageCheck.ps1:804` | Folder and message listing, depth first; changed-count warnings |
+| `PstCoverageCheck.ps1:858` | Mailbox JSON projection; per-folder missing counts and 50-message sample without IDs |
+| `PstCoverageCheck.ps1:876` | Formula escaping, BOM CSV, exclusive CreateNew temporary file, no-overwrite rename and owned-partial cleanup |
+| `PstCoverageCheck.ps1:911` | Contract finding order and fixed messages |
+| `PstCoverageCheck.ps1:944` | Verdict/exit-code precedence |
+| `PstCoverageCheck.ps1:955` | Control-character cleaning and Unicode-aware truncation |
+| `PstCoverageCheck.ps1:965` | 120-character tables and oldest-year merging into `<YYYY` |
+| `PstCoverageCheck.ps1:1005` | Text report, samples, counts and final verdict |
+| `PstCoverageCheck.ps1:1038` | Entry point, TLS 1.2+, stdout-only report/JSON, fixed stderr failures, token-reference clearing |
+| `tests/Run-Tests.ps1:1` | Offline harness, strict mode, repeated dot-source/type-load checks, pass count and failing exit |
+| `tests/Run-Tests.ps1:43` | Independent tiny in-memory PST fixture, bitwise CRC oracle, all three encodings and corruption/cycle variants |
+| `tests/Run-Tests.ps1:171` | Argument/path/matching/CSV cases |
+| `tests/Run-Tests.ps1:284` | Fake-transport retries, refresh, device-code, pagination and mailbox projection cases |
+| `tests/Run-Tests.ps1:382` | Table/year merging, Unicode/control handling, finding precedence, reader checks and output projection |
+| `README.md:1` | Plain-language usage, prompted download-and-run line, sign-in, reports, exits, limitations and privacy; Tested with remains TBD by Claude |
+| `SECURITY.md:1` | Read-only boundaries, Microsoft traffic, token handling, local output, private issue reporting |
+| `docs/SPEC_NOTES.md:1` | Contract ambiguities/disagreements and publishing follow-up |
+
+## Validation performed here
+
+Read the complete contract and both acceptance scripts, and reviewed the reference writer's structures. Cross-checked the Microsoft definitions for header/version, permutation/cyclic encoding, BTH, TCINFO, row packing, subnode entries and entry-ID/NID mapping.
+
+Reviewed the source twice for C# 5 and PowerShell 5.1 issues, including null comparison direction, pipeline arrays, dictionary access, generic-list enumeration, integer ranges, literal/regex strings, two-argument Join-Path, invariant dates, JSON depth, and cleanup ownership.
+
+Extracted the embedded production C# and the test-fixture C# into temporary files within this repository and compiled both with Windows .NET Framework `csc.exe /langversion:5 /target:library`. Both compiled without diagnostics. The review sources and DLLs were removed. These were compilation checks only: no reader fixtures or production scans were executed.
+
+PowerShell and Python were not run for validation, as requested. **No unit-test, conformance, PSScriptAnalyzer, live Graph, architecture, or performance pass is claimed.** The tests and the existing CI matrix are ready for Claude to run in both shells. `README.md` deliberately retains `TBD by Claude` under Tested with.
+
+## Points needing live verification
+
+- All offline tests under both Windows PowerShell 5.1 and PowerShell 7.4+, including constructor/method overload binding, empty/single-element collections, and stdout encoding through redirected process handles.
+- The complete independent conformance suite, especially deep multi-block heaps, table matrices and values in subnodes, cyclic encoding, lock handling, and the 20,000-item time limit.
+- Real supported Outlook exports, including actual Unicode version words and MAPI string types. The reader only accepts version 23 because the contract requires that gate.
+- Actual Microsoft device-code consent for work/school and personal accounts, organizational policy denials, refresh, and real nextLink formats. Tests inject transport/sleep and use synthetic tokens; there was no live sign-in.
+- The 50 GB / 500,000-message design target and 100,000-in-three-minutes performance target. Lookup/page caches are bounded; message metadata stays in memory. No benchmark was run.
+- Windows 10/11 x64 and ARM64 runtime behavior and antivirus/locked-output interactions.
+
+## Boundaries and choices
+
+The reader uses lazy B-tree lookups and bounded page/block caches rather than loading the complete NBT/BBT or PST. Data-tree descriptors are bounded and heap blocks are read on demand. Unneeded message bodies and attachments are not materialized. Only required properties are decoded; their values may come from either heap allocations or subnodes.
+
+Safety ceilings: depth below 64, 8,192-byte physical blocks, 1,048,576 block references per node, 1,048,576 bytes per requested property, two million contents entries/items, 100,000 folders, 16,384-character paths, and 134,217,728 retained text characters. The reader operation budget is `min(500,000,000, max(4,096, file_size / 8))`. Counts and disk ranges are also checked against file size. Crossing these limits produces damage findings and preserves whatever inventory was already read. An unreadable table contributes one unreadable placeholder because the number of lost rows cannot safely be established.
+
+Graph has separate depth, two-million-message, 100,000-folder/page and 16 MB response ceilings, repeated-link detection, fixed transport timeouts, and URL validation before sending credentials. A malformed or out-of-bounds service response ends with the fixed `cannot reach Microsoft` failure. Pagination must retain the six permitted selected message fields. Folder IDs can contain encoded characters.
+
+CSV does not reserve or write any file during argument preflight. At completion it exclusively creates `FILE.partial`, writes and flushes it, closes it, then uses the two-argument `File.Move` that refuses overwriting. Existing partials are preserved. Cleanup after a forced process kill cannot be guaranteed; see SPEC_NOTES.
+
+Each Graph message carries an internal folder index as well as its display path, so equal-looking paths do not merge counts. Matching order still uses the specified display path and subject. These internal IDs/indexes are omitted from report JSON.
+
+No deployment URL or private security contact was invented. Fill those in when the repository is published. Proposed spec corrections are confined to `docs/SPEC_NOTES.md`.

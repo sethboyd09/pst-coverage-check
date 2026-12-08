@@ -1,0 +1,489 @@
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+$root = Split-Path -Parent $PSScriptRoot
+$tool = Join-Path $root 'PstCoverageCheck.ps1'
+. $tool
+Initialize-PstCcReader
+# Loading twice must preserve the already compiled versioned type.
+. $tool
+Initialize-PstCcReader
+
+$script:total = 0; $script:passed = 0
+function Assert-True { param([bool]$Condition) if (-not $Condition) { throw 'assertion failed' } }
+function Assert-Equal { param($Actual, $Expected) if ($Actual -cne $Expected) { throw 'values differ' } }
+function Test-Case {
+    param([string]$Name, [scriptblock]$Run)
+    $script:total++
+    try { & $Run; $script:passed++; [Console]::WriteLine('PASS ' + $Name) }
+    catch { [Console]::WriteLine('FAIL ' + $Name) }
+}
+function Assert-Failure {
+    param([scriptblock]$Run, [int]$Code)
+    $script:PstCcFailureCode = 0
+    $caught = $false
+    try { & $Run | Out-Null } catch { $caught = $true }
+    Assert-True $caught
+    Assert-Equal $script:PstCcFailureCode $Code
+}
+function New-TestMail {
+    param([string]$Id = '', [string]$Subject = 'subject', [string]$Time = '2020-01-02T12:00:00Z', [string]$Folder = 'Inbox')
+    $m = New-Object PstCc010.Mail
+    $m.Id = $Id; $m.Subject = $Subject; $m.Folder = $Folder
+    if ($Time) { $m.Time = ConvertFrom-PstCcGraphDate $Time }
+    return $m
+}
+function Compare-TestMail {
+    param([object[]]$Pst, [object[]]$Box)
+    $a = New-Object 'System.Collections.Generic.List[PstCc010.Mail]'
+    $b = New-Object 'System.Collections.Generic.List[PstCc010.Mail]'
+    foreach ($m in $Pst) { $a.Add($m) }; foreach ($m in $Box) { $b.Add($m) }
+    return [PstCc010.Matching]::Compare($a, $b)
+}
+
+# A tiny independent in-memory Unicode PST. No fixture files, Python, Outlook or network.
+# CRC uses a bit-at-a-time implementation rather than the reader's lookup table.
+if ($null -eq ('PstCcTests010.Fixture' -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+namespace PstCcTests010 {
+ public static class Fixture {
+  static void W16(byte[] b,int p,int v) { Buffer.BlockCopy(BitConverter.GetBytes((ushort)v),0,b,p,2); }
+  static void W32(byte[] b,int p,uint v) { Buffer.BlockCopy(BitConverter.GetBytes(v),0,b,p,4); }
+  static void W64(byte[] b,int p,ulong v) { Buffer.BlockCopy(BitConverter.GetBytes(v),0,b,p,8); }
+  public static uint Crc(byte[] b,int p,int n) {
+   uint c=0; for(int j=p;j<p+n;j++) { c^=b[j]; for(int k=0;k<8;k++) c=(c>>1)^((c&1)!=0 ? 0xedb88320U : 0U); } return c;
+  }
+  static byte[] Heap(int sig,List<byte[]> allocations,uint root) {
+   int size=12; foreach(byte[] a in allocations) size+=a.Length;
+   int pm=(size+1)&~1; byte[] b=new byte[pm+6+allocations.Count*2];
+   W16(b,0,pm); b[2]=0xec; b[3]=(byte)sig; W32(b,4,root); W16(b,pm,allocations.Count);
+   int at=12; for(int j=0;j<allocations.Count;j++) { W16(b,pm+4+j*2,at); Buffer.BlockCopy(allocations[j],0,b,at,allocations[j].Length); at+=allocations[j].Length; }
+   W16(b,pm+4+allocations.Count*2,at); return b;
+  }
+  static byte[] Bth(int key,int ent,uint hid) { byte[] b=new byte[8]; b[0]=0xb5; b[1]=(byte)key; b[2]=(byte)ent; W32(b,4,hid); return b; }
+  static byte[] Pc(ushort[] ids,ushort[] types,byte[][] values) {
+   List<byte[]> a=new List<byte[]>(); byte[] records=new byte[ids.Length*8];
+   for(int j=0;j<ids.Length;j++) { a.Add(values[j]); W16(records,j*8,ids[j]); W16(records,j*8+2,types[j]); W32(records,j*8+4,(uint)((j+1)*32)); }
+   a.Add(records); a.Add(Bth(2,6,(uint)((ids.Length+1)*32)));
+   return Heap(0xbc,a,(uint)((ids.Length+2)*32));
+  }
+  static byte[] Tc(uint[] ids) {
+   byte[] info=new byte[30]; info[0]=0x7c; info[1]=1; W16(info,2,4); W16(info,4,4); W16(info,6,4); W16(info,8,5);
+   W32(info,10,64); W32(info,14,128); W32(info,22,0x67f20003); info[28]=4;
+   byte[] rec=new byte[ids.Length*8], matrix=new byte[ids.Length*5];
+   for(int j=0;j<ids.Length;j++) { W32(rec,j*8,ids[j]); W32(rec,j*8+4,(uint)j); W32(matrix,j*5,ids[j]); matrix[j*5+4]=128; }
+   return Heap(0x7c,new List<byte[]> { info,Bth(4,4,ids.Length==0 ? 0U : 96U),rec,matrix },32);
+  }
+  static readonly byte[] EncodeTable=new byte[] {
+65,54,19,98,168,33,110,187,244,22,204,4,127,100,232,93,30,242,203,42,116,197,94,53,
+210,149,71,158,150,45,154,136,76,125,132,63,219,172,49,182,72,95,246,196,216,57,139,231,
+35,59,56,142,200,193,223,37,177,32,165,70,96,78,156,251,170,211,86,81,69,124,85,0,
+7,201,43,157,133,155,9,160,143,173,179,15,99,171,137,75,215,167,21,90,113,102,66,191,
+38,74,107,152,250,234,119,83,178,112,5,44,253,89,58,134,126,206,6,235,130,120,87,199,
+141,67,175,180,28,212,91,205,226,233,39,79,195,8,114,128,207,176,239,245,40,109,190,48,
+77,52,146,213,14,60,34,50,229,228,249,159,194,209,10,129,18,225,238,145,131,118,227,151,
+230,97,138,23,121,164,183,220,144,122,92,140,2,166,202,105,222,80,26,17,147,185,82,135,
+88,252,237,29,55,73,27,106,224,41,51,153,189,108,217,148,243,64,84,111,240,198,115,184,
+214,62,101,24,68,31,221,103,16,241,12,25,236,174,3,161,20,123,169,11,255,248,163,192,
+162,1,247,46,188,36,104,117,13,254,186,47,181,208,218,61};
+  static readonly byte[] SwapTable=new byte[] {
+20,83,15,86,179,200,122,156,235,101,72,23,22,21,159,2,204,84,124,131,0,13,12,11,
+162,98,168,118,219,217,237,199,197,164,220,172,133,116,214,208,167,155,174,154,150,113,102,195,
+99,153,184,221,115,146,142,132,125,165,94,209,93,147,177,87,81,80,128,137,82,148,79,78,
+10,107,188,141,127,110,71,70,65,64,68,1,17,203,3,63,247,244,225,169,143,60,58,249,
+251,240,25,48,130,9,46,201,157,160,134,73,238,111,77,109,196,45,129,52,37,135,27,136,
+170,252,6,161,18,56,253,76,66,114,100,19,55,36,106,117,119,67,255,230,180,75,54,92,
+228,216,53,61,69,185,44,236,183,49,43,41,7,104,163,14,105,123,24,158,33,57,190,40,
+26,91,120,245,35,202,42,176,175,62,254,4,140,231,229,152,50,149,211,246,74,232,166,234,
+233,243,213,47,112,32,242,31,5,103,173,85,16,206,205,227,39,59,218,186,215,194,38,212,
+145,29,210,28,34,51,248,250,241,90,239,207,144,182,139,181,189,192,191,8,151,30,108,226,
+97,224,198,193,89,171,187,88,222,95,223,96,121,126,178,138};
+  public static byte[] Build(int encoding,int damage) {
+   // damage: 1 block CRC, 2 NBT cycle, 3 folder cycle, 4 property BTH cycle,
+   // 5 block BID, 6 header CRC, 7 exaggerated XBLOCK, 8 truncated file,
+   // 9 data-tree cycle, 10 BBT cycle.
+   uint[] nids={0x21,0x8022,0x802d,0x802e,0x200004};
+   byte[] entry=new byte[24]; W32(entry,20,0x8022);
+   byte[] msg=Pc(new ushort[]{0x001a,0x0037,0x0e06,0x1035},new ushort[]{31,31,64,31},
+    new byte[][]{Encoding.Unicode.GetBytes("IPM.Note"),Encoding.Unicode.GetBytes("Test mail"),
+    BitConverter.GetBytes(new DateTime(2020,1,2,12,0,0,DateTimeKind.Utc).ToFileTimeUtc()),Encoding.Unicode.GetBytes("<a@b>")});
+   if(damage==4) {
+    byte[] index=new byte[6]; W32(index,2,32);
+    byte[] header=Bth(2,6,32); header[3]=1;
+    msg=Heap(0xbc,new List<byte[]> { index,header },64);
+   }
+   byte[][] payload={Pc(new ushort[]{0x3001,0x35e0},new ushort[]{31,258},new byte[][]{Encoding.Unicode.GetBytes("Tiny"),entry}),
+    Pc(new ushort[]{0x3001},new ushort[]{31},new byte[][]{Encoding.Unicode.GetBytes("Top")}),
+    Tc(damage==3 ? new uint[]{0x8022} : new uint[0]),Tc(new uint[]{0x200004}),msg};
+   byte[] file=new byte[12288]; int at=4096; int[] offsets=new int[5], sizes=new int[5];
+   for(int j=0;j<5;j++) {
+    byte[] data=(byte[])payload[j].Clone();
+    if(encoding==1) for(int k=0;k<data.Length;k++) data[k]=EncodeTable[data[k]];
+    if(encoding==2) {
+     byte[] inverse=new byte[256]; for(int k=0;k<256;k++) inverse[EncodeTable[k]]=(byte)k;
+     int word=4+j*4;
+     for(int k=0;k<data.Length;k++) {
+      int x=(data[k]+word)&255; x=EncodeTable[x]; x=(x+(word>>8))&255; x=SwapTable[x];
+      x=(x-(word>>8))&255; x=inverse[x]; data[k]=(byte)((x-word)&255); word=(word+1)&65535;
+     }
+    }
+    int full=(data.Length+79)/64*64; offsets[j]=at; sizes[j]=data.Length;
+    Buffer.BlockCopy(data,0,file,at,data.Length); W16(file,at+full-16,data.Length); W32(file,at+full-12,Crc(data,0,data.Length)); W64(file,at+full-8,(ulong)(4+j*4));
+    at+=full;
+   }
+   int nb=8192, bb=8704;
+   for(int j=0;j<5;j++) { W64(file,nb+j*32,nids[j]); W64(file,nb+j*32+8,(ulong)(4+j*4));
+    W64(file,bb+j*24,(ulong)(4+j*4)); W64(file,bb+j*24+8,(ulong)offsets[j]); W16(file,bb+j*24+16,sizes[j]); }
+   foreach(int page in new int[]{nb,bb}) { file[page+488]=5; file[page+489]=(byte)(page==nb ? 15 : 20); file[page+490]=(byte)(page==nb ? 32 : 24);
+    file[page+496]=(byte)(page==nb ? 0x81 : 0x80); file[page+497]=file[page+496]; W64(file,page+504,(ulong)(page==nb ? 1 : 2)); }
+   if(damage==2) { file[nb+488]=1; file[nb+490]=24; file[nb+491]=1; W64(file,nb,0); W64(file,nb+8,1); W64(file,nb+16,(ulong)nb); }
+   if(damage==10) { file[bb+488]=1; file[bb+490]=24; file[bb+491]=1; W64(file,bb,0); W64(file,bb+8,2); W64(file,bb+16,(ulong)bb); }
+   foreach(int page in new int[]{nb,bb}) W32(file,page+500,Crc(file,page,496));
+   file[0]=0x21; file[1]=0x42; file[2]=0x44; file[3]=0x4e; W16(file,8,0x4d53); W16(file,10,23);
+   W64(file,0xb8,(ulong)file.Length); W64(file,0xd8,1); W64(file,0xe0,(ulong)nb); W64(file,0xe8,2); W64(file,0xf0,(ulong)bb); file[0x201]=(byte)encoding;
+   if(damage==1) file[offsets[4]+20]^=255;
+   if(damage==5) { int full=(sizes[4]+79)/64*64; file[offsets[4]+full-8]^=4; }
+   if(damage==7 || damage==9) {
+    // Store points to a forged internal block with a wildly inflated count.
+    W64(file,nb+8,6); W64(file,bb,6); file[offsets[0]]=1; file[offsets[0]+1]=1; W16(file,offsets[0]+2,damage==7 ? 65535 : 1);
+    if(damage==9) W64(file,offsets[0]+8,6);
+    int full=(sizes[0]+79)/64*64; W64(file,offsets[0]+full-8,6); W32(file,offsets[0]+full-12,Crc(file,offsets[0],sizes[0]));
+    W32(file,nb+500,Crc(file,nb,496)); W32(file,bb+500,Crc(file,bb,496));
+   }
+   W32(file,4,Crc(file,8,471)); if(damage==6) file[64]^=1;
+   if(damage==8) Array.Resize(ref file,6000);
+   return file;
+  }
+ }
+}
+'@ | Out-Null
+}
+
+$scratch = Join-Path $PSScriptRoot ('.tmp-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($scratch)
+$oldBase = $env:PSTCC_GRAPH_BASE; $oldToken = $env:PSTCC_TEST_TOKEN
+$env:PSTCC_GRAPH_BASE = ''; $env:PSTCC_TEST_TOKEN = ''
+try {
+    $pstPath = Join-Path $scratch 'tiny.pst'
+    [IO.File]::WriteAllBytes($pstPath, [PstCcTests010.Fixture]::Build(0, 0))
+    Test-Case 'manual argument parsing and switches' {
+        $o = Read-PstCcArguments @('-Pst', $pstPath, '-Json', '-Mailbox', '-Tenant', 'consumers')
+        Assert-True ($o.Json -and $o.Mailbox); Assert-Equal $o.Tenant 'consumers'
+    }
+    Test-Case 'usage rejects absent PST, unknown, duplicate, missing value and dependent switches' {
+        foreach ($a in @(@(), @('-Frobnicate'), @('-Pst'), @('-Pst', $pstPath, '-Pst', $pstPath),
+            @('-Pst', $pstPath, '-Tenant', 'common'), @('-Pst', $pstPath, '-MissingCsv', 'x.csv'),
+            @('-Pst', (Join-Path $scratch 'absent.pst')))) {
+            Assert-Failure { Read-PstCcArguments $a } 3
+        }
+    }
+    Test-Case 'relative, home and drive-root paths' {
+        Assert-Equal (Resolve-PstCcPath '.') (Get-Location).ProviderPath
+        Assert-Equal (Resolve-PstCcPath '~') ([IO.Path]::GetFullPath($HOME))
+        Assert-Equal (Resolve-PstCcPath '~/sample.pst') (Join-Path $HOME 'sample.pst')
+        $driveRoot = [IO.Path]::GetPathRoot((Get-Location).ProviderPath)
+        Assert-Equal (Resolve-PstCcPath '\sample.pst') (Join-Path $driveRoot 'sample.pst')
+        Assert-Equal (Resolve-PstCcPath '/sample.pst') (Join-Path $driveRoot 'sample.pst')
+    }
+    Test-Case 'test hook requires literal loopback host' {
+        try {
+            foreach ($bad in @('http://localhost:9000', 'https://example.com', 'file:///x')) {
+                $env:PSTCC_GRAPH_BASE = $bad
+                Assert-Failure { Read-PstCcArguments @('-Pst', $pstPath, '-Mailbox') } 3
+            }
+            $env:PSTCC_GRAPH_BASE = 'http://127.0.0.1:9000'
+            $o = Read-PstCcArguments @('-Pst', $pstPath, '-Mailbox')
+            Assert-Equal $o.GraphBase 'http://127.0.0.1:9000'
+        } finally { $env:PSTCC_GRAPH_BASE = '' }
+    }
+    Test-Case 'message ids trim brackets and whitespace case insensitively' {
+        Assert-Equal ([PstCc010.Matching]::NormalizeId(' < AbC@X > ')) 'abc@x'
+        $r = Compare-TestMail @((New-TestMail '<ABC@X>')) @((New-TestMail ' abc@x ' 'different' '' 'Other'))
+        Assert-Equal $r.InPst 1; Assert-Equal $r.Missing 0
+    }
+    Test-Case 'duplicate ids pair one for one across folders' {
+        $r = Compare-TestMail @((New-TestMail 'a')) @((New-TestMail 'a'), (New-TestMail 'a'))
+        Assert-Equal $r.InPst 1; Assert-Equal $r.Missing 1
+    }
+    Test-Case 'fallback trims subject, ignores case and truncates UTC seconds' {
+        $r = Compare-TestMail @((New-TestMail '' ' SUBJECT ' '2020-01-02T12:00:00.999Z')) @(
+            (New-TestMail 'a' 'subject' '2020-01-02T06:00:00.001-06:00'))
+        Assert-Equal $r.InPst 1
+    }
+    Test-Case 'different nonempty ids never fallback; no date has no fallback' {
+        $r = Compare-TestMail @((New-TestMail 'a'), (New-TestMail '' 'undated' '')) @(
+            (New-TestMail 'b'), (New-TestMail '' 'undated' ''))
+        Assert-Equal $r.InPst 0; Assert-Equal $r.Missing 2
+    }
+    Test-Case 'id pairing precedes fallback' {
+        $r = Compare-TestMail @((New-TestMail 'a')) @((New-TestMail ''), (New-TestMail 'a'))
+        Assert-Equal $r.InPst 1; Assert-Equal $r.MissingList[0].Id ''
+    }
+    Test-Case 'fallback no-id preference and folder ordering preserve later match' {
+        # Mailbox input order is deliberately reversed. Folder A's id-less mail goes first.
+        $r = Compare-TestMail @((New-TestMail 'pst-id'), (New-TestMail '')) @(
+            (New-TestMail 'box-id' 'subject' '2020-01-02T12:00:00Z' 'Z'),
+            (New-TestMail '' 'subject' '2020-01-02T12:00:00Z' 'A'))
+        Assert-Equal $r.InPst 1; Assert-Equal $r.MissingList[0].Folder 'Z'
+    }
+    Test-Case 'fallback ties sort subject ordinal and preserve duplicate multiplicity' {
+        $r = Compare-TestMail @((New-TestMail '' 's')) @((New-TestMail 'upper' 'S'), (New-TestMail 'lower' 's'))
+        Assert-Equal $r.MissingList[0].Id 'lower'
+    }
+    Test-Case 'after-export, only-in-PST and empty-PST rules' {
+        $r = Compare-TestMail @((New-TestMail 'pst')) @((New-TestMail 'new' 'new' '2021-01-01T00:00:00Z'))
+        Assert-Equal $r.AfterExport 1; Assert-Equal $r.OnlyInPst 1; Assert-Equal $r.Missing 0
+        $r = Compare-TestMail @() @((New-TestMail 'new'))
+        Assert-Equal $r.AfterExport 0; Assert-Equal $r.Missing 1
+    }
+    Test-Case 'cached-export finding requires every missing time to precede oldest PST mail' {
+        $r = Compare-TestMail @((New-TestMail 'pst')) @((New-TestMail 'old' 'old' '2019-01-01T12:00:00Z'))
+        Assert-True $r.Cached
+        $r = Compare-TestMail @((New-TestMail 'pst')) @((New-TestMail 'old' 'old' ''))
+        Assert-True (-not $r.Cached)
+        $r = Compare-TestMail @((New-TestMail 'pst')) @((New-TestMail 'different'))
+        Assert-True (-not $r.Cached)
+    }
+    Test-Case 'all Excel formula triggers and embedded quotes' {
+        foreach ($s in @('=x', '+x', '-x', '@x', "`tx", "`rx")) { Assert-True ((ConvertTo-PstCcCsvCell $s).StartsWith('"' + "'")) }
+        Assert-Equal (ConvertTo-PstCcCsvCell 'a"b') '"a""b"'
+    }
+    Test-Case 'CSV BOM, column order, local date, sorted rows and atomic completion' {
+        $file = Join-Path $scratch 'missing.csv'
+        $r = Compare-TestMail @() @((New-TestMail '' 'older' '2019-01-01T00:00:00Z'), (New-TestMail '' '=newer'))
+        Write-PstCcCsv $file $r.MissingList
+        $bytes = [IO.File]::ReadAllBytes($file)
+        Assert-Equal (($bytes[0..2] | ForEach-Object { $_.ToString('x2') }) -join '') 'efbbbf'
+        $rows = @([IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8))
+        Assert-Equal $rows[0] 'Folder,Received,From,Subject'
+        Assert-True ($rows[1].Contains("'=newer")); Assert-True ($rows[2].Contains('older'))
+        Assert-True (-not [IO.File]::Exists($file + '.partial'))
+        Assert-Failure { Write-PstCcCsv $file @() } 3
+        Assert-Equal ([IO.File]::ReadAllBytes($file).Length) $bytes.Length
+    }
+    Test-Case 'refuse existing partial and remove own partial if promotion fails' {
+        $file = Join-Path $scratch 'partial.csv'; $partial = $file + '.partial'
+        [IO.File]::WriteAllText($partial, 'keep')
+        Assert-Failure { Write-PstCcCsv $file @() } 3
+        Assert-Equal ([IO.File]::ReadAllText($partial)) 'keep'
+        [IO.File]::Delete($partial)
+        $script:racePath = $file
+        # The enumerator runs after CreateNew and causes File.Move to fail.
+        $enumerable = New-Object 'System.Collections.Generic.List[PstCc010.Mail]'
+        $enumerable.Add((New-TestMail))
+        # Use a directory at the final path during row formatting to force promotion failure.
+        $originalDate = ${function:ConvertTo-PstCcLocalDate}
+        try {
+            function ConvertTo-PstCcLocalDate { param($Time) [void][IO.Directory]::CreateDirectory($script:racePath); return '' }
+            Assert-Failure { Write-PstCcCsv $file $enumerable } 3
+            Assert-True (-not [IO.File]::Exists($partial))
+        } finally { Set-Item Function:ConvertTo-PstCcLocalDate $originalDate }
+    }
+    Test-Case 'throttles retry eight times, default delay and maximum delay' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            $script:requests++
+            if ($script:requests -le 3) {
+                $raw = @('', '999', '1')[$script:requests - 1]
+                return @{ Status = 429; Headers = @{ 'Retry-After' = $raw }; Body = $null }
+            }
+            return @{ Status = 200; Headers = @{}; Body = @{ value = @() } }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        $script:requests = 0; $script:delays = New-Object 'System.Collections.Generic.List[int]'
+        Invoke-PstCcGraphRequest $ctx 'https://graph.microsoft.com/v1.0/me' | Out-Null
+        Assert-Equal ($script:delays -join ',') '10,120,1'; Assert-Equal $script:requests 4
+        $ctx.Transport = { param($Method, $Url, $Body, $Headers, $OAuth) $script:requests++; return @{ Status = 503; Headers = @{}; Body = $null } }
+        $script:requests = 0; $script:delays.Clear()
+        Assert-Failure { Invoke-PstCcGraphRequest $ctx 'https://graph.microsoft.com/v1.0/me' } 4
+        Assert-Equal $script:requests 9; Assert-Equal $script:delays.Count 8
+    }
+    Test-Case 'other server errors use 2,4,8 delays; denied and network failures do not retry' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth) $script:requests++; return @{ Status = $script:status; Headers = @{}; Body = $null }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        $script:requests = 0; $script:status = 500; $script:delays.Clear()
+        Assert-Failure { Invoke-PstCcGraphRequest $ctx 'https://graph.microsoft.com/v1.0/me' } 4
+        Assert-Equal ($script:delays -join ',') '2,4,8'; Assert-Equal $script:requests 4
+        foreach ($s in @(401, 403, 0)) {
+            $script:requests = 0; $script:status = $s; $script:delays.Clear()
+            Assert-Failure { Invoke-PstCcGraphRequest $ctx 'https://graph.microsoft.com/v1.0/me' } 4
+            Assert-Equal $script:requests 1; Assert-Equal $script:delays.Count 0
+        }
+    }
+    Test-Case '401 refreshes once, replaces access token and then stops' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            if ($OAuth) { $script:refreshes++; return @{ Status = 200; Headers = @{}; Body = @{ access_token = 'replacement' } } }
+            $script:requests++; return @{ Status = 401; Headers = @{}; Body = $null }
+        } { param($Seconds) }
+        $ctx.Refresh = 'memory-only'; $script:refreshes = 0; $script:requests = 0
+        Assert-Failure { Invoke-PstCcGraphRequest $ctx 'https://graph.microsoft.com/v1.0/me' } 4
+        Assert-Equal $script:refreshes 1; Assert-Equal $script:requests 2; Assert-Equal $ctx.Access 'replacement'
+    }
+    Test-Case 'device-code pending and slow-down use the service interval; tokens stay in context' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            Assert-Equal $Method 'POST'; Assert-True $OAuth
+            if ($Url.EndsWith('/devicecode')) {
+                Assert-True ($Body.Contains('Mail.ReadBasic'))
+                return @{ Status = 200; Body = @{ device_code = 'synthetic-device'; message = 'Synthetic sign-in instructions'; interval = 1; expires_in = 900 } }
+            }
+            $script:polls++
+            if ($script:polls -eq 1) { return @{ Status = 400; Body = @{ error = 'authorization_pending' } } }
+            if ($script:polls -eq 2) { return @{ Status = 400; Body = @{ error = 'slow_down' } } }
+            return @{ Status = 200; Body = @{ access_token = 'synthetic-access'; refresh_token = 'synthetic-refresh' } }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        $script:polls = 0; $script:delays.Clear()
+        $savedErr = [Console]::Error; $capturedErr = New-Object IO.StringWriter
+        try {
+            [Console]::SetError($capturedErr)
+            Connect-PstCcGraph $ctx
+        } finally { [Console]::SetError($savedErr) }
+        Assert-Equal ($script:delays -join ',') '1,1,6'
+        Assert-Equal $ctx.Access 'synthetic-access'; Assert-Equal $ctx.Refresh 'synthetic-refresh'
+        Assert-True (-not $capturedErr.ToString().Contains('synthetic-access'))
+        Assert-True (-not $capturedErr.ToString().Contains('synthetic-device'))
+    }
+    Test-Case 'pagination follows allowed links and rejects repeated links and external hosts' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            return @{ Status = 200; Headers = @{}; Body = @{ value = @(@{ id = 'x' }); '@odata.nextLink' = $Url } }
+        } { param($Seconds) }
+        Assert-Failure { Get-PstCcGraphPages $ctx 'https://graph.microsoft.com/v1.0/me/mailFolders' } 4
+        foreach ($url in @('http://graph.microsoft.com/v1.0/me', 'https://evil.example/v1.0/me', 'https://graph.microsoft.com/v1.0/me/messages')) {
+            Assert-Failure { Invoke-PstCcGraphRequest $ctx $url } 4
+        }
+    }
+    Test-Case 'mailbox listing, changed count, matching and JSON projection with fake transport' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            Assert-Equal $Method 'GET'
+            if ($Url.EndsWith('/me')) { return @{ Status = 200; Body = @{ mail = 'synthetic@example.test' } } }
+            if ($Url.Contains('/messages?')) {
+                return @{ Status = 200; Body = @{ value = @(
+                    @{ internetMessageId = 'old'; subject = 'old subject'; receivedDateTime = '2019-01-02T12:00:00Z'; from = @{ emailAddress = @{ name = 'Sender'; address = 'a@example.test' } } },
+                    @{ internetMessageId = 'new'; subject = 'new subject'; sentDateTime = '2021-01-02T12:00:00Z' }) } }
+            }
+            return @{ Status = 200; Body = @{ value = @(@{ id = 'folder'; displayName = 'Inbox'; totalItemCount = 3; childFolderCount = 0 }) } }
+        } { param($Seconds) }
+        $ctx.TestHook = $true; $ctx.Access = 'fake'
+        $state = Read-PstCcMailbox $ctx
+        Assert-Equal $state.Changed.Count 1; Assert-Equal $state.Changed[0] 'Inbox'
+        $p = New-Object 'System.Collections.Generic.List[PstCc010.Mail]'; $p.Add((New-TestMail 'pst'))
+        $r = [PstCc010.Matching]::Compare($p, $state.Mail)
+        $b = ConvertTo-PstCcMailbox $state $r
+        Assert-Equal $b.messages 2; Assert-Equal $b.missing 1; Assert-Equal $b.after_export 1
+        Assert-Equal $b.folders.Count 1; Assert-Equal $b.folders[0].missing 1
+        Assert-Equal $b.missing_sample.Count 1; Assert-Equal $b.missing_sample[0].from 'Sender <a@example.test>'
+        Assert-Equal $b.account 'synthetic@example.test'
+    }
+    Test-Case 'year table merges old years, keeps unknown last and fits 120 columns' {
+        $map = [ordered]@{}; foreach ($year in 1980..2026) { $map[[string]$year] = 1 }; $map['unknown'] = 2
+        $lines = @(Format-PstCcTable @(@{ path = ('long/' * 30); items = 49; by_year = $map }))
+        Assert-True ($lines[0] -match '<\d{4}'); Assert-True ($lines[0] -match '\?\s+Total$')
+        foreach ($line in $lines) { Assert-True ($line.Length -le 120) }
+    }
+    Test-Case 'text sanitizes controls and preserves Unicode without splitting surrogate pairs' {
+        Assert-Equal (Format-PstCcText "hello`tworld`n") 'hello world '
+        $emoji = [char]::ConvertFromUtf32(0x1f600)
+        Assert-Equal (Format-PstCcText ($emoji + 'abc')) ($emoji + 'abc')
+        $short = Format-PstCcText ('a' + $emoji + 'long') 5
+        Assert-True (-not $short.Contains([string][char]0xd83d))
+    }
+    Test-Case 'finding order, cached advice, date range and verdict precedence' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 1))
+        $inv.Mail.Add((New-TestMail 'present')); $inv.MailItems = 1; $inv.Damaged = $true
+        $r = Compare-TestMail @((New-TestMail 'present')) @((New-TestMail 'old' 'old' '2019-01-01T00:00:00Z'), (New-TestMail 'after' 'after' '2021-01-01T00:00:00Z'))
+        $f = @(Get-PstCcFindings $inv @{ Changed = @('Inbox') } $r)
+        Assert-Equal ((@($f | ForEach-Object { $_.code })) -join ',') 'PST_DAMAGED,MISSING_MAIL,CACHED_EXPORT_LIKELY,MAILBOX_CHANGED,PST_SUMMARY,AFTER_EXPORT,ONLY_IN_PST'
+        Assert-True ($f[2].message.Contains('Download email for the past'))
+        Assert-Equal (Get-PstCcVerdict $f).Exit 2
+        Assert-Equal (Get-PstCcVerdict @($f | Where-Object { $_.code -eq 'MISSING_MAIL' })).Verdict 'missing'
+        Assert-Equal (Get-PstCcVerdict @((New-PstCcFinding 'NO_MAIL' 'warning' 'no mail'))).Exit 1
+        Assert-Equal (Get-PstCcVerdict @((New-PstCcFinding 'COMPLETE' 'info' 'every message'))).Exit 0
+    }
+    Test-Case 'C# CRC independent oracle and standard known bytes' {
+        $b = [Text.Encoding]::ASCII.GetBytes('123456789')
+        Assert-Equal ([PstCc010.Reader]::Crc($b, 0, $b.Length)) ([PstCcTests010.Fixture]::Crc($b, 0, $b.Length))
+        Assert-Equal ([PstCc010.Reader]::Crc([byte[]]@(1), 0, 1)) ([uint32]1996959894)
+    }
+    Test-Case 'C# header magic, ANSI, unknown versions, short header and CRC' {
+        $b = [PstCcTests010.Fixture]::Build(0, 0)
+        Assert-Equal ([PstCc010.Reader]::HeaderStatus($b)) ''
+        $b[0] = 0; Assert-Equal ([PstCc010.Reader]::HeaderStatus($b)) 'NOT_A_PST'; $b[0] = 0x21
+        $b[10] = 14; Assert-Equal ([PstCc010.Reader]::HeaderStatus($b)) 'PST_UNSUPPORTED'
+        $b[10] = 99; Assert-Equal ([PstCc010.Reader]::HeaderStatus($b)) 'NOT_A_PST'
+        $b[10] = 23; $b[64] = 1; Assert-Equal ([PstCc010.Reader]::HeaderStatus($b)) 'PST_DAMAGED'
+        Assert-Equal ([PstCc010.Reader]::HeaderStatus((New-Object byte[] 0))) 'NOT_A_PST'
+    }
+    Test-Case 'C# permute known vector and cyclic involution over full byte range' {
+        Assert-Equal (([PstCc010.Reader]::Decode([byte[]]@(65, 54, 19, 98, 168, 33), 1, 0)) -join ',') '0,1,2,3,4,5'
+        $bytes = [byte[]](0..255)
+        $encoded = [PstCc010.Reader]::Decode($bytes, 2, [uint32]305419896)
+        Assert-True (($encoded -join ',') -ne ($bytes -join ','))
+        Assert-Equal (([PstCc010.Reader]::Decode($encoded, 2, [uint32]305419896)) -join ',') ($bytes -join ',')
+    }
+    foreach ($encoding in @(0, 1, 2)) {
+        Test-Case ('C# complete byte-array inventory encoding ' + $encoding) {
+            $r = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build($encoding, 0))
+            Assert-Equal $r.Error ''; Assert-True (-not $r.Damaged)
+            Assert-Equal $r.Items 1; Assert-Equal $r.MailItems 1; Assert-Equal $r.Folders.Count 1
+            Assert-Equal $r.Folders[0].Path '(top)'; Assert-Equal $r.DisplayName 'Tiny'
+            Assert-Equal $r.Mail[0].Subject 'Test mail'
+            Assert-Equal $r.Mail[0].Time.ToUniversalTime().Year 2020
+        }
+    }
+    foreach ($damage in 1..10) {
+        Test-Case ('C# damaged block, structure or cycle ' + $damage) {
+            $r = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, $damage))
+            Assert-True $r.Damaged
+            if ($damage -in @(1, 4, 5)) { Assert-Equal $r.Unreadable 1; Assert-Equal $r.Items 0 }
+        }
+    }
+    Test-Case 'C# mail-class prefixes' {
+        foreach ($cls in @('', 'IPM.Note.Custom', 'ipm.schedule.meeting.request', 'IPM.Post', 'REPORT.IPM.Note.NDR')) { Assert-True ([PstCc010.Reader]::IsMail($cls)) }
+        foreach ($cls in @('IPM.Appointment', 'IPM.Contact', 'IPM.Task', 'IPM.StickyNote')) { Assert-True (-not [PstCc010.Reader]::IsMail($cls)) }
+    }
+    Test-Case 'JSON projection hides ids; years sorted and date includes offset' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 0))
+        $p = ConvertTo-PstCcInventory $inv $pstPath
+        $json = ConvertTo-Json -InputObject $p -Depth 32
+        Assert-True (-not $json.Contains('<a@b>')); Assert-True (-not $json.Contains('Time'))
+        Assert-True ($p.oldest_mail -match 'T\d\d:\d\d:\d\d[+-]\d\d:\d\d$')
+        $map = ConvertTo-PstCcYearMap @{ unknown = 1; '2020' = 1; '1999' = 1 }
+        Assert-Equal (@($map.Keys) -join ',') '1999,2020,unknown'
+        $report = [ordered]@{ pst = $p; mailbox = $null; findings = @(New-PstCcFinding 'PST_SUMMARY' 'info' 'one item'); verdict = 'ok' }
+        $lines = @(Format-PstCcReport $report)
+        Assert-Equal $lines[-1] 'Verdict: ok'
+        foreach ($line in $lines) { Assert-True ($line.Length -le 120) }
+    }
+    Test-Case 'entry point returns JSON and exit 0; usage is one fixed stderr line and no stdout' {
+        $savedOut = [Console]::Out; $savedErr = [Console]::Error
+        $out = New-Object IO.StringWriter; $err = New-Object IO.StringWriter
+        try {
+            [Console]::SetOut($out); [Console]::SetError($err)
+            $code = Invoke-PstCcMain @('-Pst', $pstPath, '-Json')
+            Assert-Equal $code 0
+            $j = ConvertFrom-Json -InputObject $out.ToString()
+            Assert-Equal $j.tool 'PstCoverageCheck'; Assert-Equal $j.pst.items 1; Assert-Equal $err.ToString() ''
+            [void]$out.GetStringBuilder().Clear()
+            $code = Invoke-PstCcMain @('-Pst', $pstPath, '-Json', '-Json')
+            Assert-Equal $code 3; Assert-Equal $out.ToString() ''
+            Assert-True ($err.ToString() -match '^Error: [^\r\n]+\r?\n$')
+        } finally { [Console]::SetOut($savedOut); [Console]::SetError($savedErr) }
+    }
+} finally {
+    $env:PSTCC_GRAPH_BASE = $oldBase; $env:PSTCC_TEST_TOKEN = $oldToken
+    # Delete only this test's verified, unique directory underneath tests/.
+    $resolvedScratch = [IO.Path]::GetFullPath($scratch)
+    $allowedParent = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
+    if ($resolvedScratch.StartsWith($allowedParent, [StringComparison]::OrdinalIgnoreCase) -and
+        [IO.Path]::GetFileName($resolvedScratch).StartsWith('.tmp-')) {
+        Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
+    }
+}
+[Console]::WriteLine($script:passed.ToString() + '/' + $script:total + ' passed')
+if ($script:passed -ne $script:total) { exit 1 }
+exit 0

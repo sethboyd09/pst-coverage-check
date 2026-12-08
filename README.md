@@ -1,0 +1,90 @@
+# PST Coverage Check
+
+Check an Outlook export before you lose access to the original mailbox. Outlook can report a successful export even when it exports only the mail cached on your computer.
+
+PST Coverage Check lists the contents of a `.pst` by folder and year. With `-Mailbox`, it signs you in to Microsoft and checks which messages in your mailbox are absent from the export. A message moved to a different folder can still match.
+
+It opens the PST read-only. It needs no Outlook installation, modules, administrator access, or app registration.
+
+## Download and run
+
+Use Windows PowerShell 5.1 or PowerShell 7.4 or later on Windows 10 22H2 or Windows 11. Download `PstCoverageCheck.ps1` from this project's published release. The following single line asks for the published script's raw download URL and your PST path, downloads the script into the current folder, and runs it:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri (Read-Host 'Published PstCoverageCheck.ps1 download URL') -OutFile .\PstCoverageCheck.ps1; if ($?) { powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\PstCoverageCheck.ps1 -Pst (Read-Host 'PST path') }
+```
+
+The repository has no publishing URL configured yet; use the URL supplied by the project maintainer. Review downloaded scripts before running them. The download command writes the script itself; checking a PST writes nothing unless you request a CSV.
+
+## Examples
+
+Check a PST without making any network requests:
+
+```powershell
+.\PstCoverageCheck.ps1 -Pst 'C:\Backups\mail.pst'
+```
+
+Compare it with your signed-in mailbox and save the missing messages' metadata to a new CSV:
+
+```powershell
+.\PstCoverageCheck.ps1 -Pst 'C:\Backups\mail.pst' -Mailbox -MissingCsv '.\missing.csv'
+```
+
+Produce JSON for another tool:
+
+```powershell
+pwsh -NoProfile -File .\PstCoverageCheck.ps1 -Pst '.\mail.pst' -Mailbox -Json
+```
+
+Use `-Tenant organizations`, `-Tenant consumers`, or your tenant ID or domain if you need to restrict sign-in. `-Tenant` and `-MissingCsv` require `-Mailbox`. Relative paths use your current folder; `~` uses your home folder; a single leading slash uses the current drive's root. Quote paths containing spaces.
+
+## Microsoft sign-in
+
+With `-Mailbox`, Microsoft gives you a code and a sign-in address. Open that address, enter the code, and choose the account whose mailbox you exported. Sign-in instructions go to stderr, including when you request JSON.
+
+The consent screen names **Microsoft Graph Command Line Tools**, the Microsoft public client specified for this tool. It requests `Mail.ReadBasic` to read basic mail metadata and `offline_access` to refresh the session during a long listing. It does not request permission to modify mail or read message bodies or attachments. Your organization's policies may prevent consent or device-code sign-in.
+
+Access and refresh tokens stay in process memory and are discarded when the run finishes. There is no saved sign-in cache. Each new run signs in again.
+
+## Reading the report
+
+The first table counts readable PST items by folder and local calendar year, including calendar and contact items. Only mail enters the mailbox comparison. An unknown date appears under `?`; if many years exist, `<YYYY` combines years before that year. Empty folders are listed. Search folders are skipped. Deleted Items is included.
+
+With `-Mailbox`, the report adds a missing-mail table, up to 20 recent examples, and four counts:
+
+- **In PST:** matched anywhere in the file, first by message ID, then by subject and timestamp under the fallback rules.
+- **Missing:** mailbox mail that could not be matched and was not dated after the newest PST mail.
+- **Arrived after export:** unmatched mail newer than the newest dated PST mail. This is an estimate based on message dates; the PST does not supply a reliable export-completion timestamp.
+- **Only in PST:** unmatched PST mail, which may have been deleted from the mailbox or come from another account.
+
+Findings follow the tables. A likely cached export means every missing message predates the oldest PST mail. In Outlook, open Account Settings, change **Download email for the past** to **All**, wait for synchronization to finish, and export again. If the PST is damaged, run **scanpst (Inbox Repair Tool) on a copy** and check that copy again. An unreadable message is counted separately; the tool keeps scanning.
+
+The final verdict is `ok`, `check`, `missing`, or `action`. An offline `ok` means the PST was read successfully; a mailbox comparison supplies the evidence about missing mailbox mail. A changing mailbox can produce a warning, so check again after activity settles if needed.
+
+The optional CSV contains every missing message's folder, received or sent timestamp, sender, and subject, newest first. It uses UTF-8 with a BOM for Excel. Formula-like cells are prefixed with an apostrophe. Existing destination and `.partial` files are refused. The tool creates its own `.partial` file and renames it after completion, removing it on a handled failure. A terminated process or power loss can leave that temporary file; inspect or remove it before trying the same name again.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | PST read successfully; with comparison, nothing missing and no warnings |
+| 1 | Missing mail or a warning; review the findings |
+| 2 | Unsupported, locked, damaged, or invalid PST; some items may be unreadable |
+| 3 | Invalid arguments, missing file, or unusable CSV destination |
+| 4 | Microsoft sign-in or Graph request failed |
+
+Usage and Graph failures produce a fixed `Error:` line on stderr and no report on stdout. JSON contains no message IDs or authentication tokens. Its missing sample contains at most 50 messages.
+
+## Limits and privacy
+
+Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST, `.olm`, shared mailboxes, Exchange Online Archive, and calendar/contact/task comparison are outside its scope. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
+
+The reader streams disk blocks and keeps mail metadata in memory. Its design targets 50 GB files and 500,000 messages; performance has not yet been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 128 million retained text characters. Crossing a reader limit is reported as damage, so a very unusual valid file can require another inspection tool. The Graph listing also has depth, page, folder, item, and response-size limits.
+
+PST contents are never uploaded. Offline checks make no network requests. Mailbox checks send authentication requests to Microsoft sign-in and GET requests to Microsoft Graph; they never send PST subjects, senders, dates, IDs, or file paths. Reports and CSVs contain private metadata: store and share them accordingly. See [SECURITY.md](SECURITY.md) for details.
+
+For contributors, dot-sourcing the script loads its functions without starting a scan. Run `tests/Run-Tests.ps1` in each supported shell for offline unit tests. The independently maintained `conformance/` suite exercises broader PST layouts and a local mock Graph server. Environment variables `PSTCC_GRAPH_BASE` and `PSTCC_TEST_TOKEN` are reserved for that suite. The override accepts only host `127.0.0.1`; clear those variables for normal use.
+
+## Tested with
+
+TBD by Claude

@@ -15,7 +15,7 @@ function Test-Case {
     param([string]$Name, [scriptblock]$Run)
     $script:total++
     try { & $Run; $script:passed++; [Console]::WriteLine('PASS ' + $Name) }
-    catch { [Console]::WriteLine('FAIL ' + $Name) }
+    catch { [Console]::WriteLine('FAIL ' + $Name + ' (line ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.Exception.Message + ')') }
 }
 function Assert-Failure {
     param([scriptblock]$Run, [int]$Code)
@@ -45,7 +45,7 @@ function New-TestReader {
     param([byte[]]$Bytes)
     $stream = New-Object IO.MemoryStream -ArgumentList (,$Bytes)
     $flags = [Reflection.BindingFlags]'Instance,NonPublic'
-    return [Activator]::CreateInstance([PstCc010.Reader], $flags, $null, [object[]]@($stream, $false), $null)
+    return [Activator]::CreateInstance([PstCc010.Reader], $flags, $null, [object[]]@($stream.psobject.BaseObject, $false), $null)
 }
 function Set-TestReaderField {
     param($Reader, [string]$Name, [long]$Value)

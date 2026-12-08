@@ -42,22 +42,24 @@ Use `-Tenant organizations`, `-Tenant consumers`, or your tenant ID or domain if
 
 With `-Mailbox`, Microsoft gives you a code and a sign-in address. Open that address, enter the code, and choose the account whose mailbox you exported. Sign-in instructions go to stderr, including when you request JSON.
 
-The consent screen names **Microsoft Graph Command Line Tools**, the Microsoft public client specified for this tool. It requests `Mail.ReadBasic` to read basic mail metadata and `offline_access` to refresh the session during a long listing. It does not request permission to modify mail or read message bodies or attachments. Your organization's policies may prevent consent or device-code sign-in.
+The consent screen names **Microsoft Graph Command Line Tools**, the Microsoft public client specified for this tool. It requests `Mail.ReadBasic` to read basic mail metadata, `User.Read` to show your account name, and `offline_access` to refresh the session during a long listing. Refresh requests send the same scopes. It does not request permission to modify mail or read message bodies or attachments. Your organization's policies may prevent consent or device-code sign-in.
 
 Access and refresh tokens stay in process memory and are discarded when the run finishes. There is no saved sign-in cache. Each new run signs in again.
 
+If the account-name lookup fails, comparison continues and JSON reports `mailbox.account` as `null`. The connection uses the system proxy with default credentials. Connection failures and 100-second request timeouts get three retries with waits of 2, 4 and 8 seconds.
+
 ## Reading the report
 
-The first table counts readable PST items by folder and local calendar year, including calendar and contact items. Only mail enters the mailbox comparison. An unknown date appears under `?`; if many years exist, `<YYYY` combines years before that year. Empty folders are listed. Search folders are skipped. Deleted Items is included.
+The first table counts readable PST items by folder and local calendar year, including calendar and contact items. Every readable item can match a Graph message, including sharing invitations that Outlook assigns a different class. Classes decide mail totals and the only-in-PST count. An unknown date appears under `?`; if many years exist, `<YYYY` combines years before that year. Empty folders are listed. Search folders are skipped. Deleted Items is included.
 
 With `-Mailbox`, the report adds a missing-mail table, up to 20 recent examples, and four counts:
 
 - **In PST:** matched anywhere in the file, first by message ID, then by subject and timestamp under the fallback rules.
-- **Missing:** mailbox mail that could not be matched and was not dated after the newest PST mail.
-- **Arrived after export:** unmatched mail newer than the newest dated PST mail. This is an estimate based on message dates; the PST does not supply a reliable export-completion timestamp.
+- **Missing:** mailbox mail that could not be matched and was not dated after the export estimate.
+- **Arrived after export:** unmatched mail newer than the newest PST mail date at or before the file's last-write time plus one day. This ignores junk far-future dates. Without an eligible PST mail date, nothing enters this bucket. Message dates and file modification times do not establish the actual export-completion time.
 - **Only in PST:** unmatched PST mail, which may have been deleted from the mailbox or come from another account.
 
-Findings follow the tables. A likely cached export means every missing message predates the oldest PST mail. In Outlook, open Account Settings, change **Download email for the past** to **All**, wait for synchronization to finish, and export again. If the PST is damaged, run **scanpst (Inbox Repair Tool) on a copy** and check that copy again. An unreadable message is counted separately; the tool keeps scanning.
+Findings follow the tables. A likely cached export means every missing message predates the oldest PST mail. In Outlook, open Account Settings, change **Download email for the past** to **All**, wait for synchronization to finish, and export again. If the PST is damaged, run **scanpst (Inbox Repair Tool) on a copy** and check that copy again. An unreadable message is counted separately; the tool keeps scanning. Structural failures name the failed structure. Close Outlook before scanning: a PST open for writing is reported as `PST_LOCKED`, even if its writer allows shared access.
 
 The final verdict is `ok`, `check`, `missing`, or `action`. An offline `ok` means the PST was read successfully; a mailbox comparison supplies the evidence about missing mailbox mail. A changing mailbox can produce a warning, so check again after activity settles if needed.
 
@@ -69,7 +71,7 @@ The optional CSV contains every missing message's folder, received or sent times
 | --- | --- |
 | 0 | PST read successfully; with comparison, nothing missing and no warnings |
 | 1 | Missing mail or a warning; review the findings |
-| 2 | Unsupported, locked, damaged, or invalid PST; some items may be unreadable |
+| 2 | Unsupported, locked, inaccessible, damaged, invalid, or limit-stopped PST; counts may be incomplete |
 | 3 | Invalid arguments, missing file, or unusable CSV destination |
 | 4 | Microsoft sign-in or Graph request failed |
 
@@ -77,9 +79,9 @@ Usage and Graph failures produce a fixed `Error:` line on stderr and no report o
 
 ## Limits and privacy
 
-Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST, `.olm`, shared mailboxes, Exchange Online Archive, and calendar/contact/task comparison are outside its scope. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
+Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST (including version 36/37), Windows Information Protection protected PST, `.olm`, shared mailboxes, Exchange Online Archive, and a separate calendar/contact/task comparison are outside its scope. Missing or unexpected property types are treated as absent; invalid or post-year-9000 dates appear as unknown. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
 
-The reader streams disk blocks and keeps mail metadata in memory. Its design targets 50 GB files and 500,000 messages; performance has not yet been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 128 million retained text characters. Crossing a reader limit is reported as damage, so a very unusual valid file can require another inspection tool. The Graph listing also has depth, page, folder, item, and response-size limits.
+The reader streams disk blocks and keeps matching metadata in memory. Its design targets 50 GB files and 500,000 messages; performance has not yet been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 134,217,728 retained text characters. Decoded blocks have a work budget of 16 times the file size plus 256 MB; shared blocks count on every read. Work or memory ceilings stop the scan with `PST_LIMIT`, exit 2, and partial counts that can still be compared. Graph pages are processed as they arrive, retaining only matching and report metadata. The Graph listing also has depth, page, folder, item, and response-size limits.
 
 PST contents are never uploaded. Offline checks make no network requests. Mailbox checks send authentication requests to Microsoft sign-in and GET requests to Microsoft Graph; they never send PST subjects, senders, dates, IDs, or file paths. Reports and CSVs contain private metadata: store and share them accordingly. See [SECURITY.md](SECURITY.md) for details.
 

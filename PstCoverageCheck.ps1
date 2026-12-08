@@ -10,12 +10,16 @@ using System.IO;
 using System.Text;
 using System.Globalization;
 using System.Collections.Generic;
+using System.Collections;
+using System.Net;
+using System.Threading;
 
 namespace PstCc010 {
     public sealed class Mail {
         public string Id = "", Subject = "", Folder = "", From = "";
         public DateTime? Time;
         public bool Used;
+        public bool IsMail = true;
         public string Bucket = "";
         public int Sequence;
         public int FolderIndex = -1;
@@ -27,10 +31,11 @@ namespace PstCc010 {
         public SortedDictionary<string,long> Classes = new SortedDictionary<string,long>(StringComparer.Ordinal);
     }
     public sealed class Inventory {
-        public string Error = "", Encryption = "none", DisplayName = "";
-        public bool Damaged;
+        public string Error = "", UnsupportedReason = "", DamageReason = "", Encryption = "none", DisplayName = "";
+        public bool Damaged, Limited;
         public long Size, Items, MailItems, Unreadable;
         public DateTime? Oldest, Newest;
+        public DateTime LastWriteUtc = DateTime.MaxValue;
         public List<Folder> Folders = new List<Folder>();
         public List<Mail> Mail = new List<Mail>();
     }
@@ -64,15 +69,23 @@ namespace PstCc010 {
         }
         static long T(Mail m) { return m.Time.HasValue ? m.Time.Value.ToUniversalTime().Ticks : 0; }
         public static Comparison Compare(List<Mail> pst, List<Mail> box) {
+            return Compare(pst,box,DateTime.MaxValue);
+        }
+        public static Comparison Compare(List<Mail> pst, List<Mail> box, DateTime lastWriteUtc) {
             Comparison r = new Comparison();
             Dictionary<string,Queue<Mail>> ids = new Dictionary<string,Queue<Mail>>(StringComparer.Ordinal);
             Dictionary<string,Queue<Mail>> noId = new Dictionary<string,Queue<Mail>>(StringComparer.Ordinal);
             Dictionary<string,Queue<Mail>> withId = new Dictionary<string,Queue<Mail>>(StringComparer.Ordinal);
             long oldest = Int64.MaxValue, newest = 0;
+            long exportLimit = lastWriteUtc.Ticks > DateTime.MaxValue.Ticks-TimeSpan.TicksPerDay ?
+                DateTime.MaxValue.Ticks : lastWriteUtc.Ticks+TimeSpan.TicksPerDay;
             foreach (Mail m in pst) {
                 m.Used = false; m.Id = NormalizeId(m.Id);
                 Enqueue(ids,m.Id,m);
-                if (m.Time.HasValue) { oldest = Math.Min(oldest,T(m)); newest = Math.Max(newest,T(m)); }
+                if (m.IsMail && m.Time.HasValue) {
+                    oldest = Math.Min(oldest,T(m));
+                    if (T(m)<=exportLimit) newest = Math.Max(newest,T(m));
+                }
             }
             int seq = 0;
             foreach (Mail m in box) {
@@ -103,18 +116,104 @@ namespace PstCc010 {
                 }
             }
             r.Cached = r.Cached && r.Missing > 0;
-            foreach (Mail m in pst) if (!m.Used) r.OnlyInPst++;
+            foreach (Mail m in pst) if (m.IsMail && !m.Used) r.OnlyInPst++;
             r.MissingList.Sort(delegate(Mail a, Mail b) {
                 int c = T(b).CompareTo(T(a)); return c == 0 ? a.Sequence.CompareTo(b.Sequence) : c;
             });
             return r;
         }
     }
+    // Abort also bounds slow response bodies, beyond HttpWebRequest's initial timeout.
+    public sealed class RequestDeadline : IDisposable {
+        readonly Timer timer;
+        public RequestDeadline(WebRequest request,int milliseconds) {
+            timer=new Timer(delegate(object state) { try { ((WebRequest)state).Abort(); } catch { } },request,milliseconds,Timeout.Infinite);
+        }
+        public void Dispose() { timer.Dispose(); }
+    }
+    // Small JSON reader shared by both shells. Strings never undergo date coercion.
+    public sealed class JsonReader {
+        readonly string text; int at;
+        JsonReader(string value) { text=value; }
+        void Space() { while(at<text.Length && (text[at]==' ' || text[at]=='\r' || text[at]=='\n' || text[at]=='\t')) at++; }
+        char Next() { if(at>=text.Length) throw new InvalidDataException(); return text[at++]; }
+        void Expect(char c) { if(Next()!=c) throw new InvalidDataException(); }
+        string ReadString() {
+            Expect('"'); StringBuilder b=new StringBuilder();
+            while(true) {
+                char c=Next(); if(c=='"') return b.ToString();
+                if(c<32) throw new InvalidDataException();
+                if(c!='\\') { b.Append(c); continue; }
+                c=Next();
+                switch(c) {
+                    case '"': case '\\': case '/': b.Append(c); break;
+                    case 'b': b.Append('\b'); break; case 'f': b.Append('\f'); break;
+                    case 'n': b.Append('\n'); break; case 'r': b.Append('\r'); break; case 't': b.Append('\t'); break;
+                    case 'u':
+                        int n;
+                        if(at>text.Length-4 || !Int32.TryParse(text.Substring(at,4),NumberStyles.AllowHexSpecifier,CultureInfo.InvariantCulture,out n))
+                            throw new InvalidDataException();
+                        at+=4; b.Append((char)n); break;
+                    default: throw new InvalidDataException();
+                }
+            }
+        }
+        object Value(int depth) {
+            if(depth>64) throw new InvalidDataException(); Space();
+            if(at>=text.Length) throw new InvalidDataException();
+            char c=text[at];
+            if(c=='"') return ReadString();
+            if(c=='{') {
+                at++; Hashtable obj=new Hashtable(StringComparer.Ordinal); Space();
+                if(at<text.Length && text[at]=='}') { at++; return obj; }
+                while(true) {
+                    Space(); string key=ReadString(); Space(); Expect(':');
+                    if(obj.ContainsKey(key)) throw new InvalidDataException(); obj.Add(key,Value(depth+1)); Space();
+                    c=Next(); if(c=='}') return obj; if(c!=',') throw new InvalidDataException();
+                }
+            }
+            if(c=='[') {
+                at++; ArrayList items=new ArrayList(); Space();
+                if(at<text.Length && text[at]==']') { at++; return items.ToArray(); }
+                while(true) {
+                    items.Add(Value(depth+1)); Space(); c=Next();
+                    if(c==']') return items.ToArray(); if(c!=',') throw new InvalidDataException();
+                }
+            }
+            foreach(string word in new string[] { "true","false","null" }) {
+                if(at<=text.Length-word.Length && String.CompareOrdinal(text,at,word,0,word.Length)==0) {
+                    at+=word.Length; return word=="null" ? null : (object)(word=="true");
+                }
+            }
+            int start=at;
+            if(text[at]=='-') at++;
+            if(at>=text.Length || text[at]<'0' || text[at]>'9') throw new InvalidDataException();
+            if(text[at]=='0') at++; else while(at<text.Length && text[at]>='0' && text[at]<='9') at++;
+            if(at<text.Length && text[at]=='.') { at++; Digits(); }
+            if(at<text.Length && (text[at]=='e' || text[at]=='E')) {
+                at++; if(at<text.Length && (text[at]=='+' || text[at]=='-')) at++; Digits();
+            }
+            string number=text.Substring(start,at-start); long integer; double real;
+            if(Int64.TryParse(number,NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out integer)) return integer;
+            if(!Double.TryParse(number,NumberStyles.Float,CultureInfo.InvariantCulture,out real) || Double.IsInfinity(real)) throw new InvalidDataException();
+            return real;
+        }
+        void Digits() {
+            int start=at; while(at<text.Length && text[at]>='0' && text[at]<='9') at++;
+            if(start==at) throw new InvalidDataException();
+        }
+        public static object Parse(string value) {
+            if(value==null || value.Length>16777216) throw new InvalidDataException();
+            JsonReader r=new JsonReader(value); object result=r.Value(0); r.Space();
+            if(r.at!=value.Length) throw new InvalidDataException(); return result;
+        }
+    }
     // MS-PST 2.2 (NDB), 2.3 (LTP), 2.4 (messaging), 5 (algorithms).
     // All disk reads use subtraction-based range checks before seeking/allocating.
     public sealed class Reader : IDisposable {
         Stream stream;
-        long length, operations, operationLimit, itemLimit, scanned, retainedCharacters;
+        long length, operations, operationLimit, itemLimit, scanned, retainedCharacters, decodedBytes, decodedLimit;
+        long retainedLimit = 134217728L;
         ulong nbtBid, nbtOffset, bbtBid, bbtOffset;
         int crypt;
         Inventory result = new Inventory();
@@ -125,6 +224,8 @@ namespace PstCc010 {
         DateTime lastProgress = DateTime.UtcNow;
         bool progress;
         const int MaxBlocksPerNode = 1048576, MaxValue = 1048576;
+        sealed class LimitException : Exception { }
+        static void Limit(bool b) { if (!b) throw new LimitException(); }
         sealed class Node { public ulong Data, Sub; }
         sealed class Block { public ulong Bid, Offset; public int Size; }
         sealed class Row { public uint Id, Index; }
@@ -164,7 +265,7 @@ namespace PstCc010 {
                 Node n = R.Subnode(N.Sub,hnid);
                 List<Block> p = R.DataParts(n.Data);
                 long total = 0;
-                foreach (Block b in p) { total += b.Size; Need(total <= MaxValue); }
+                foreach (Block b in p) { total += b.Size; Limit(total <= MaxValue); }
                 byte[] v = new byte[(int)total]; int at = 0;
                 foreach (Block b in p) { byte[] a = R.ReadBlock(b); Buffer.BlockCopy(a,0,v,at,a.Length); at += a.Length; }
                 return v;
@@ -230,8 +331,9 @@ namespace PstCc010 {
         public static string HeaderStatus(byte[] h) {
             if(h.Length<12 || U32(h,0)!=0x4e444221U || U16(h,8)!=0x4d53) return "NOT_A_PST";
             int ver=U16(h,10);
-            if(ver==14 || ver==15) return "PST_UNSUPPORTED";
+            if(ver==14 || ver==15 || ver==36 || ver==37) return "PST_UNSUPPORTED";
             if(ver!=23) return "NOT_A_PST";
+            if(h.Length>0x201 && h[0x201]==0x10) return "PST_UNSUPPORTED";
             if(h.Length<564 || Crc(h,8,471)!=U32(h,4)) return "PST_DAMAGED";
             return "";
         }
@@ -239,10 +341,11 @@ namespace PstCc010 {
             stream=s; length=s.Length; result.Size=length;
             // Work budgets bound even a graph with repeated cross-links, independent of depth.
             operationLimit=Math.Min(500000000L,Math.Max(4096L,length/8));
+            decodedLimit=length>(Int64.MaxValue-268435456L)/16 ? Int64.MaxValue : length*16+268435456L;
             itemLimit=Math.Min(2000000L,Math.Max(1L,length/8)); progress=showProgress;
         }
         public void Dispose() { if(stream!=null) stream.Dispose(); }
-        void Tick() { operations++; Need(operations<=operationLimit); }
+        void Tick() { operations++; Limit(operations<=operationLimit); }
         byte[] Read(ulong at,int count) {
             Tick(); Need(count>=0 && count<=8192 && at<=(ulong)length && (ulong)count<=(ulong)length-at);
             byte[] b=new byte[count]; stream.Position=(long)at; int done=0;
@@ -291,6 +394,8 @@ namespace PstCc010 {
         byte[] ReadBlock(Block block) {
             int full=(block.Size+16+63)/64*64; byte[] b=Read(block.Offset,full); int t=full-16;
             Need(U16(b,t)==block.Size && U64(b,t+8)==block.Bid && Crc(b,0,block.Size)==U32(b,t+4));
+            // Charge every block materialization, including shared blocks on each read.
+            Limit(block.Size<=decodedLimit-decodedBytes); decodedBytes+=block.Size;
             byte[] data=Slice(b,0,block.Size);
             return (block.Bid&2)==0 ? Decode(data,crypt,(uint)(block.Bid&0xffffffffUL)) : data;
         }
@@ -299,15 +404,18 @@ namespace PstCc010 {
             Expand(bid,0,-1,p,seen); return p;
         }
         long Expand(ulong bid,int depth,int expected,List<Block> parts,HashSet<ulong> seen) {
-            Tick(); Need(depth<64 && seen.Add(bid&~1UL) && seen.Count<=MaxBlocksPerNode && seen.Count<=length/64+1);
+            Tick(); Need(depth<64 && seen.Add(bid&~1UL));
             Block block=GetBlock(bid);
-            if((bid&2)==0) { Need(expected<=0); parts.Add(block); return block.Size; }
+            if((bid&2)==0) {
+                Need(expected<=0 && parts.Count<=length/64); Limit(parts.Count<MaxBlocksPerNode);
+                parts.Add(block); seen.Remove(bid&~1UL); return block.Size;
+            }
             byte[] b=ReadBlock(block); Need(b.Length>=8 && b[0]==1 && (b[1]==1 || b[1]==2));
             int level=b[1], count=U16(b,2); Need(expected<0 || level==expected);
             Need(count>0 && count<=(b.Length-8)/8);
             long total=0;
             for(int j=0;j<count;j++) total+=Expand(U64(b,8+j*8),depth+1,level-1,parts,seen);
-            Need(total==U32(b,4) && total<=length); return total;
+            Need(total==U32(b,4) && total<=length); seen.Remove(bid&~1UL); return total;
         }
         Node Subnode(ulong bid,uint nid) {
             HashSet<ulong> seen=new HashSet<ulong>();
@@ -333,7 +441,7 @@ namespace PstCc010 {
         }
         void BthWalk(Heap h,uint hid,int level,int key,int ent,Action<byte[],int> record,HashSet<uint> seen,int depth) {
             Tick(); Need(depth<64); if(hid==0) { Need(depth==0); return; }
-            Need(seen.Add(hid) && seen.Count<=length/8 && seen.Count<=MaxBlocksPerNode);
+            Need(seen.Add(hid) && seen.Count<=length/8); Limit(seen.Count<=MaxBlocksPerNode);
             byte[] b=h.Hid(hid); int size=key+(level==0 ? ent : 4); Need(b.Length>0 && b.Length%size==0);
             for(int p=0;p<b.Length;p+=size) {
                 if(level==0) record(b,p); else BthWalk(h,U32(b,p+key),level-1,key,ent,record,seen,depth+1);
@@ -353,15 +461,21 @@ namespace PstCc010 {
         }
         string Text(Heap h,Dictionary<ushort,Prop> pc,ushort id) {
             Prop p; if(!pc.TryGetValue(id,out p)) return "";
-            Need(p.Type==31 || p.Type==30); byte[] b=h.Value(p.Value);
+            if(p.Type!=31 && p.Type!=30) return "";
+            byte[] b=h.Value(p.Value);
             if(p.Type==31) { Need(b.Length%2==0); return Encoding.Unicode.GetString(b).TrimEnd('\0'); }
-            return Encoding.GetEncoding(1252).GetString(b).TrimEnd('\0');
+            Encoding encoding;
+            try { encoding=Encoding.GetEncoding(1252); }
+            catch(ArgumentException) { encoding=Encoding.GetEncoding(28591); }
+            catch(NotSupportedException) { encoding=Encoding.GetEncoding(28591); }
+            return encoding.GetString(b).TrimEnd('\0');
         }
         DateTime? Time(Heap h,Dictionary<ushort,Prop> pc,ushort id) {
-            Prop p; if(!pc.TryGetValue(id,out p)) return null; Need(p.Type==0x40);
+            Prop p; if(!pc.TryGetValue(id,out p) || p.Type!=0x40) return null;
             byte[] b=h.Value(p.Value); Need(b.Length==8);
-            long ft=BitConverter.ToInt64(b,0); Need(ft>=0);
-            return DateTime.FromFileTimeUtc(ft);
+            long ft=BitConverter.ToInt64(b,0); if(ft<=0) return null;
+            try { DateTime dt=DateTime.FromFileTimeUtc(ft); return dt.Year>9000 ? (DateTime?)null : dt; }
+            catch(ArgumentOutOfRangeException) { return null; }
         }
         List<uint> Rows(uint nid) {
             Heap h=new Heap(this,GetNode(nid),0x7c); byte[] info=h.Hid(h.Root);
@@ -377,7 +491,7 @@ namespace PstCc010 {
             Need(idOffset>=0);
             List<Row> rows=new List<Row>(); HashSet<uint> indexes=new HashSet<uint>();
             Bth(h,U32(info,10),4,4,delegate(byte[] b,int p) {
-                Need(rows.Count<itemLimit); uint index=U32(b,p+4); Need(indexes.Add(index));
+                Limit(rows.Count<itemLimit); uint index=U32(b,p+4); Need(indexes.Add(index));
                 rows.Add(new Row { Id=U32(b,p),Index=index });
             });
             rows.Sort(delegate(Row a,Row b) { return a.Index.CompareTo(b.Index); });
@@ -405,35 +519,41 @@ namespace PstCc010 {
                 if(cls.StartsWith(p,StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
-        void Damage(Folder f) { result.Damaged=true; if(f!=null) { f.Unreadable++; result.Unreadable++; } }
+        void Damage(Folder f) {
+            result.Damaged=true;
+            if(f!=null) { f.Unreadable++; result.Unreadable++; }
+            else if(result.DamageReason.Length==0) result.DamageReason="The PST folder tree or B-trees could not be read.";
+        }
         void Retain(long count) {
-            Need(count>=0 && retainedCharacters<=134217728L-count);
+            Limit(count>=0 && retainedCharacters<=retainedLimit-count);
             retainedCharacters+=count;
         }
         void Item(uint nid,Folder f) {
             try {
-                Need(++scanned<=itemLimit && messages.Add(nid));
+                Limit(++scanned<=itemLimit); Need(messages.Add(nid));
                 Heap h=new Heap(this,GetNode(nid),0xbc); Dictionary<ushort,Prop> pc=Pc(h);
                 string cls=Text(h,pc,0x001a); if(cls.Length==0) cls="IPM.Note";
                 DateTime? time=Time(h,pc,0x0e06); if(!time.HasValue) time=Time(h,pc,0x0039);
                 // Read all required properties before committing any of this item's counts.
                 Mail m=new Mail { Id=Text(h,pc,0x1035),Subject=Text(h,pc,0x0037),Time=time,Folder=f.Path };
+                if(m.Subject.Length>0 && m.Subject[0]=='\u0001') m.Subject=m.Subject.Substring(Math.Min(2,m.Subject.Length));
+                m.IsMail=IsMail(cls);
                 string name=Text(h,pc,0x0c1a), email=Text(h,pc,0x5d01);
                 if(email.Length==0) email=Text(h,pc,0x0c1f);
                 m.From=name.Length>0 && email.Length>0 ? name+" <"+email+">" : name+email;
-                byte[] size=Property(h,pc,0x0e08); if(size.Length>0) Need(size.Length==4);
                 if(!f.Classes.ContainsKey(cls)) Retain(cls.Length);
-                if(IsMail(cls)) Retain((long)m.Id.Length+m.Subject.Length+m.From.Length);
+                Retain((long)m.Id.Length+m.Subject.Length+m.From.Length);
+                result.Mail.Add(m);
                 f.Items++; result.Items++; Count(f.Classes,cls);
                 Count(f.Years,time.HasValue ? time.Value.ToLocalTime().Year.ToString("D4",CultureInfo.InvariantCulture) : "unknown");
                 if(IsMail(cls)) {
-                    f.MailItems++; result.MailItems++; result.Mail.Add(m);
+                    f.MailItems++; result.MailItems++;
                     if(time.HasValue) {
                         if(!result.Oldest.HasValue || time.Value<result.Oldest.Value) result.Oldest=time;
                         if(!result.Newest.HasValue || time.Value>result.Newest.Value) result.Newest=time;
                     }
                 }
-            } catch { Damage(f); }
+            } catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(f); }
             if(progress && (DateTime.UtcNow-lastProgress).TotalSeconds>=1) {
                 Console.Error.WriteLine("Scanned "+scanned.ToString(CultureInfo.InvariantCulture)+" items..."); lastProgress=DateTime.UtcNow;
             }
@@ -441,41 +561,57 @@ namespace PstCc010 {
         void WalkFolder(uint nid,string parent,int depth,bool top) {
             if((nid&31)==3) return;
             try {
-                Need(depth<64 && folders.Count<itemLimit && folders.Count<100000 && folders.Add(nid));
+                Need(depth<64 && folders.Add(nid)); Limit(folders.Count<=itemLimit && folders.Count<=100000);
                 Heap h=new Heap(this,GetNode(nid),0xbc); Dictionary<ushort,Prop> pc=Pc(h);
                 string name=Text(h,pc,0x3001), path=top ? "(top)" : (parent.Length==0 ? name : parent+"/"+name);
-                Need(path.Length<=16384); Retain(path.Length);
+                Limit(path.Length<=16384); Retain(path.Length);
                 Folder f=new Folder { Path=path }; List<uint> contents=null;
-                try { contents=Rows((nid&~31U)|14U); } catch { Damage(f); }
+                try { contents=Rows((nid&~31U)|14U); }
+                catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(f); }
                 if(!top || contents==null || contents.Count>0) result.Folders.Add(f);
                 if(contents!=null) foreach(uint id in contents) Item(id,f);
                 List<uint> children=Rows((nid&~31U)|13U);
                 foreach(uint child in children) WalkFolder(child,top ? "" : path,depth+1,false);
-            } catch { Damage(null); }
+            } catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(null); }
         }
         Inventory Scan() {
             try {
                 byte[] h=Read(0,(int)Math.Min(length,564)); string status=HeaderStatus(h);
-                if(status=="NOT_A_PST" || status=="PST_UNSUPPORTED") { result.Error=status; return result; }
-                if(status.Length>0) result.Damaged=true;
+                if(status=="NOT_A_PST" || status=="PST_UNSUPPORTED") {
+                    result.Error=status;
+                    int ver=U16(h,10);
+                    result.UnsupportedReason=ver==36 || ver==37 ? "OST format is not supported." :
+                        (ver==14 || ver==15 ? "ANSI PST from Outlook 2002 or older is not supported." :
+                        "Windows Information Protection protected PST is not supported.");
+                    return result;
+                }
+                if(status.Length>0) { result.Damaged=true; result.DamageReason="The PST header could not be validated."; }
                 Need(h.Length>=564); crypt=h[0x201]; Need(crypt<=2);
                 result.Encryption=new string[] { "none","permute","cyclic" }[crypt];
-                if(U64(h,0xb8)>(ulong)length) result.Damaged=true;
+                if(U64(h,0xb8)>(ulong)length) { result.Damaged=true; result.DamageReason="The PST header's declared file length is invalid."; }
                 nbtBid=U64(h,0xd8); nbtOffset=U64(h,0xe0); bbtBid=U64(h,0xe8); bbtOffset=U64(h,0xf0);
                 Heap store=new Heap(this,GetNode(0x21),0xbc); Dictionary<ushort,Prop> pc=Pc(store);
                 result.DisplayName=Text(store,pc,0x3001); byte[] entry=Property(store,pc,0x35e0);
                 Need(entry.Length==24); uint ipm=U32(entry,20); Need((ipm&31)==2);
                 WalkFolder(ipm,"",0,true);
-            } catch { result.Damaged=true; }
+            } catch(LimitException) { result.Limited=true; }
+            catch(OutOfMemoryException) { result.Limited=true; }
+            catch { Damage(null); }
             return result;
         }
         public static Inventory ScanBytes(byte[] b) { using(Reader r=new Reader(new MemoryStream(b,false),false)) return r.Scan(); }
+        public static string OpenError(Exception e) {
+            return (e.HResult&65535)==32 ? "PST_LOCKED" : "PST_NO_ACCESS";
+        }
         public static Inventory ScanFile(string path) {
             Stream s;
-            try { s=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite,65536,FileOptions.RandomAccess); }
-            catch { return new Inventory { Error="PST_LOCKED" }; }
+            try { s=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.RandomAccess); }
+            catch(Exception e) { return new Inventory { Error=OpenError(e) }; }
             bool show=false; try { show=!Console.IsErrorRedirected; } catch { }
-            using(Reader r=new Reader(s,show)) return r.Scan();
+            using(Reader r=new Reader(s,show)) {
+                r.result.LastWriteUtc=File.GetLastWriteTimeUtc(path);
+                return r.Scan();
+            }
         }
     }
 }
@@ -607,48 +743,59 @@ function ConvertTo-PstCcInventory {
     return $p
 }
 
-function Invoke-PstCcHttp {
-    param([string]$Method, [string]$Url, [string]$Body, $Headers, [bool]$OAuth)
+function New-PstCcHttpRequest {
+    param([string]$Method, [string]$Url, $Headers)
     # Disable redirects: bearer credentials and device/refresh codes never cross hosts.
     $request = [Net.HttpWebRequest]::Create($Url)
     $request.Method = $Method; $request.AllowAutoRedirect = $false
-    $request.Timeout = 60000; $request.ReadWriteTimeout = 60000
+    $request.Timeout = 100000; $request.ReadWriteTimeout = 100000
+    $request.Proxy = [Net.WebRequest]::GetSystemWebProxy()
+    if ($null -ne $request.Proxy) { $request.Proxy.Credentials = [Net.CredentialCache]::DefaultCredentials }
     $request.Accept = 'application/json'
     foreach ($key in $Headers.Keys) { $request.Headers[[string]$key] = [string]$Headers[$key] }
-    $response = $null
+    return $request
+}
+
+function Invoke-PstCcHttp {
+    param([string]$Method, [string]$Url, [string]$Body, $Headers, [bool]$OAuth)
+    $request = New-PstCcHttpRequest $Method $Url $Headers
+    $deadline = New-Object PstCc010.RequestDeadline($request, 100000)
     try {
-        if ($Method -eq 'POST') {
-            $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
-            $request.ContentType = 'application/x-www-form-urlencoded'
-            $request.ContentLength = $bytes.Length
-            $s = $request.GetRequestStream()
-            try { $s.Write($bytes, 0, $bytes.Length) } finally { $s.Dispose() }
-        }
-        $response = $request.GetResponse()
-    } catch [Net.WebException] {
-        $response = $_.Exception.Response
-        if ($null -eq $response) { return @{ Status = 0; Headers = @{}; Body = $null } }
-    } catch { return @{ Status = 0; Headers = @{}; Body = $null } }
-    try {
-        $status = [int]$response.StatusCode
-        $rh = @{ 'Retry-After' = $response.Headers['Retry-After'] }
-        $data = $null
-        if (($status -ge 200 -and $status -lt 300) -or $OAuth) {
-            if ($response.ContentLength -gt 16777216) { return @{ Status = 0; Headers = @{}; Body = $null } }
-            $reader = New-Object IO.StreamReader($response.GetResponseStream(), [Text.Encoding]::UTF8)
-            try {
-                $builder = New-Object Text.StringBuilder
-                $buf = New-Object char[] 8192
-                while (($n = $reader.Read($buf, 0, $buf.Length)) -gt 0) {
-                    if ($builder.Length + $n -gt 16777216) { return @{ Status = 0; Headers = @{}; Body = $null } }
-                    [void]$builder.Append($buf, 0, $n)
-                }
-                $data = ConvertFrom-Json -InputObject $builder.ToString() -ErrorAction Stop
-            } catch { return @{ Status = 0; Headers = @{}; Body = $null } }
-            finally { $reader.Dispose() }
-        }
-        return @{ Status = $status; Headers = $rh; Body = $data }
-    } finally { if ($null -ne $response) { $response.Dispose() } }
+        $response = $null
+        try {
+            if ($Method -eq 'POST') {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($Body)
+                $request.ContentType = 'application/x-www-form-urlencoded'
+                $request.ContentLength = $bytes.Length
+                $s = $request.GetRequestStream()
+                try { $s.Write($bytes, 0, $bytes.Length) } finally { $s.Dispose() }
+            }
+            $response = $request.GetResponse()
+        } catch [Net.WebException] {
+            $response = $_.Exception.Response
+            if ($null -eq $response) { return @{ Status = 0; Headers = @{}; Body = $null } }
+        } catch { return @{ Status = 0; Headers = @{}; Body = $null } }
+        try {
+            $status = [int]$response.StatusCode
+            $rh = @{ 'Retry-After' = $response.Headers['Retry-After'] }
+            $data = $null
+            if (($status -ge 200 -and $status -lt 300) -or $OAuth) {
+                if ($response.ContentLength -gt 16777216) { return @{ Status = 0; Headers = @{}; Body = $null } }
+                $reader = New-Object IO.StreamReader($response.GetResponseStream(), [Text.Encoding]::UTF8)
+                try {
+                    $builder = New-Object Text.StringBuilder
+                    $buf = New-Object char[] 8192
+                    while (($n = $reader.Read($buf, 0, $buf.Length)) -gt 0) {
+                        if ($builder.Length + $n -gt 16777216) { return @{ Status = 0; Headers = @{}; Body = $null } }
+                        [void]$builder.Append($buf, 0, $n)
+                    }
+                    $data = [PstCc010.JsonReader]::Parse($builder.ToString())
+                } catch { return @{ Status = 0; Headers = @{}; Body = $null } }
+                finally { $reader.Dispose() }
+            }
+            return @{ Status = $status; Headers = $rh; Body = $data }
+        } finally { if ($null -ne $response) { $response.Dispose() } }
+    } finally { $deadline.Dispose() }
 }
 
 function New-PstCcGraphContext {
@@ -658,6 +805,7 @@ function New-PstCcGraphContext {
     $token = ''
     if ($Options.GraphBase) { $base = $Options.GraphBase; $login = $Options.GraphBase; $token = [string]$env:PSTCC_TEST_TOKEN }
     return @{ Base = $base; Login = $login; Tenant = $Options.Tenant; Access = $token; Refresh = ''
+        Scope = 'https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/User.Read offline_access'
         Transport = $Transport; Sleep = $Sleep; TestHook = [bool]$Options.GraphBase }
 }
 
@@ -687,7 +835,7 @@ function Connect-PstCcGraph {
     param($Context)
     if ($Context.TestHook) { return }
     $client = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
-    $r = Request-PstCcOAuth $Context 'devicecode' @{ client_id = $client; scope = 'https://graph.microsoft.com/Mail.ReadBasic offline_access' }
+    $r = Request-PstCcOAuth $Context 'devicecode' @{ client_id = $client; scope = $Context.Scope }
     if ($r.Status -ne 200) { Stop-PstCc 4 'cannot reach Microsoft' }
     $device = [string](Get-PstCcProperty $r.Body 'device_code' '')
     $message = [string](Get-PstCcProperty $r.Body 'message' '')
@@ -721,48 +869,26 @@ function Connect-PstCcGraph {
 function Assert-PstCcGraphUrl {
     param($Context, [string]$Url)
     $u = $null; $b = [Uri]$Context.Base
-    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { Stop-PstCc 4 'cannot reach Microsoft' }
-    if ($u.Scheme -cne $b.Scheme -or $u.Authority -cne $b.Authority -or $u.UserInfo -or $u.Fragment -or
-        -not $u.AbsolutePath.StartsWith($b.AbsolutePath.TrimEnd('/') + '/v1.0/me', [StringComparison]::Ordinal)) {
-        Stop-PstCc 4 'cannot reach Microsoft'
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u) -or
+        $u.Scheme -cne $b.Scheme -or $u.Host -cne $b.Host -or $u.Port -ne $b.Port -or $u.UserInfo -or $u.Fragment) {
+        Stop-PstCc 4 'Microsoft Graph returned an unexpected link'
     }
-    # Only our three listing resources and /me are followed, including pagination.
-    $relative = $u.AbsolutePath.Substring($b.AbsolutePath.TrimEnd('/').Length)
-    if ($relative -notmatch '^/v1\.0/me(?:/mailFolders(?:/[^/]+/(?:messages|childFolders))?)?$') {
-        Stop-PstCc 4 'cannot reach Microsoft'
-    }
-    $query = @{}
-    foreach ($part in @($u.Query.TrimStart('?') -split '&')) {
-        if (-not $part) { continue }
-        $pair = @($part -split '=', 2)
-        $key = [Uri]::UnescapeDataString($pair[0].Replace('+', ' '))
-        $value = ''
-        if ($pair.Count -eq 2) { $value = [Uri]::UnescapeDataString($pair[1].Replace('+', ' ')) }
-        if ($query.ContainsKey($key) -or $key -notin @('$top', '$skip', '$skiptoken', '$select', 'includeHiddenFolders')) {
-            Stop-PstCc 4 'cannot reach Microsoft'
-        }
-        $query[$key] = $value
-    }
-    if ($query.ContainsKey('$select')) {
-        if (-not $relative.EndsWith('/messages', [StringComparison]::Ordinal)) { Stop-PstCc 4 'cannot reach Microsoft' }
-        $fields = @($query['$select'] -split ',')
-        $allowed = @('internetMessageId', 'receivedDateTime', 'sentDateTime', 'subject', 'from', 'isDraft')
-        if ($fields.Count -ne 6 -or @($fields | Select-Object -Unique).Count -ne 6 -or
-            @($fields | Where-Object { $_ -cnotin $allowed }).Count -gt 0) { Stop-PstCc 4 'cannot reach Microsoft' }
-    } elseif ($relative.EndsWith('/messages', [StringComparison]::Ordinal)) { Stop-PstCc 4 'cannot reach Microsoft' }
+    # Graph owns nextLink path/query syntax. URLs we construct use fixed paths and fields.
 }
 
 function Invoke-PstCcGraphRequest {
-    param($Context, [string]$Url)
+    param($Context, [string]$Url, [switch]$Optional)
     Assert-PstCcGraphUrl $Context $Url
     $throttles = 0; $servers = 0; $refreshed = $false
     while ($true) {
-        $r = & $Context.Transport 'GET' $Url '' @{ Authorization = ('Bearer ' + $Context.Access) } $false
+        try { $r = & $Context.Transport 'GET' $Url '' @{ Authorization = ('Bearer ' + $Context.Access) } $false }
+        catch { $r = @{ Status = 0; Headers = @{}; Body = $null } }
         $status = [int]$r.Status
         if ($status -ge 200 -and $status -lt 300) { return $r.Body }
+        if ($Optional) { return $null }
         if ($status -eq 401 -and -not $refreshed -and $Context.Refresh -and -not $Context.TestHook) {
             $refreshed = $true
-            $t = Request-PstCcOAuth $Context 'token' @{ client_id = '14d82eec-204b-4c2f-b7e8-296a70dab67e'; grant_type = 'refresh_token'; refresh_token = $Context.Refresh }
+            $t = Request-PstCcOAuth $Context 'token' @{ client_id = '14d82eec-204b-4c2f-b7e8-296a70dab67e'; grant_type = 'refresh_token'; refresh_token = $Context.Refresh; scope = $Context.Scope }
             if ($t.Status -ne 200) { Stop-PstCc 4 'Microsoft Graph refused the request (HTTP 401)' }
             Set-PstCcTokens $Context $t.Body
             continue
@@ -775,7 +901,7 @@ function Invoke-PstCcGraphRequest {
             & $Context.Sleep $delay
             continue
         }
-        if ($status -ge 500 -and $status -le 599 -and $status -ne 503 -and $servers -lt 3) {
+        if (($status -eq 0 -or ($status -ge 500 -and $status -le 599 -and $status -ne 503)) -and $servers -lt 3) {
             & $Context.Sleep ([int][Math]::Pow(2, $servers + 1)); $servers++
             continue
         }
@@ -804,8 +930,8 @@ function Get-PstCcGraphPages {
 function Read-PstCcGraphFolders {
     param($Context, $State, [string]$Url, [string]$Parent = '', [int]$Depth = 0)
     if ($Depth -ge 64) { Stop-PstCc 4 'cannot reach Microsoft' }
-    $children = @(Get-PstCcGraphPages $Context $Url)
-    foreach ($f in $children) {
+    Get-PstCcGraphPages $Context $Url | ForEach-Object {
+        $f = $_
         $id = [string](Get-PstCcProperty $f 'id' '')
         if (-not $id -or -not $State.Seen.Add($id) -or $State.Seen.Count -gt 100000) { Stop-PstCc 4 'cannot reach Microsoft' }
         $name = [string](Get-PstCcProperty $f 'displayName' '')
@@ -814,14 +940,15 @@ function Read-PstCcGraphFolders {
         $entry = [ordered]@{ path = $path; messages = 0L; missing = 0L; by_year_missing = @{} }
         [void]$State.Folders.Add($entry)
         $endpoint = $Context.Base + '/v1.0/me/mailFolders/' + [Uri]::EscapeDataString($id)
-        $list = @(Get-PstCcGraphPages $Context ($endpoint + '/messages?$select=internetMessageId,receivedDateTime,sentDateTime,subject,from,isDraft&$top=500'))
-        foreach ($g in $list) {
+        $folderIndex = $State.Folders.Count - 1
+        Get-PstCcGraphPages $Context ($endpoint + '/messages?$select=internetMessageId,receivedDateTime,sentDateTime,subject,from&$top=500') | ForEach-Object {
+            $g = $_
             if ($State.Mail.Count -ge 2000000) { Stop-PstCc 4 'cannot reach Microsoft' }
             $m = New-Object PstCc010.Mail
-            $m.Id = [string](Get-PstCcProperty $g 'internetMessageId' '')
+            $m.Id = [PstCc010.Matching]::NormalizeId([string](Get-PstCcProperty $g 'internetMessageId' ''))
             $m.Subject = [string](Get-PstCcProperty $g 'subject' '')
             $m.Folder = $path
-            $m.FolderIndex = $State.Folders.Count - 1
+            $m.FolderIndex = $folderIndex
             $time = ConvertFrom-PstCcGraphDate (Get-PstCcProperty $g 'receivedDateTime')
             if ($null -eq $time) { $time = ConvertFrom-PstCcGraphDate (Get-PstCcProperty $g 'sentDateTime') }
             $m.Time = $time
@@ -830,12 +957,10 @@ function Read-PstCcGraphFolders {
             $email = [string](Get-PstCcProperty $address 'address' '')
             if ($senderName -and $email) { $m.From = $senderName + ' <' + $email + '>' } else { $m.From = $senderName + $email }
             [void]$State.Mail.Add($m)
+            $entry.messages++
         }
-        $entry.messages = [long]$list.Count
-        if ([long](Get-PstCcProperty $f 'totalItemCount' $list.Count) -ne $list.Count) { [void]$State.Changed.Add($path) }
-        if ([long](Get-PstCcProperty $f 'childFolderCount' 0) -gt 0) {
-            Read-PstCcGraphFolders $Context $State ($endpoint + '/childFolders?includeHiddenFolders=true&$top=100') $path ($Depth + 1)
-        }
+        if ([long](Get-PstCcProperty $f 'totalItemCount' $entry.messages) -ne $entry.messages) { [void]$State.Changed.Add($path) }
+        Read-PstCcGraphFolders $Context $State ($endpoint + '/childFolders?includeHiddenFolders=true&$top=100') $path ($Depth + 1)
     }
 }
 
@@ -843,9 +968,10 @@ function Read-PstCcMailbox {
     param($Context)
     Connect-PstCcGraph $Context
     $snapshot = [datetime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-    $me = Invoke-PstCcGraphRequest $Context ($Context.Base + '/v1.0/me')
-    $account = [string](Get-PstCcProperty $me 'userPrincipalName' '')
-    if (-not $account) { $account = [string](Get-PstCcProperty $me 'mail' '') }
+    $me = Invoke-PstCcGraphRequest $Context ($Context.Base + '/v1.0/me') -Optional
+    $account = Get-PstCcProperty $me 'userPrincipalName'
+    if (-not $account) { $account = Get-PstCcProperty $me 'mail' }
+    if (-not $account) { $account = $null }
     $state = @{ Account = $account; Snapshot = $snapshot
         Mail = (New-Object 'System.Collections.Generic.List[PstCc010.Mail]')
         Folders = (New-Object 'System.Collections.Generic.List[object]')
@@ -913,17 +1039,22 @@ function Get-PstCcFindings {
     # Emit directly in the contract's order, including repeat MAILBOX_CHANGED entries.
     switch ($Inventory.Error) {
         'NOT_A_PST' { New-PstCcFinding 'NOT_A_PST' 'error' 'This is not an Outlook data file.'; return }
-        'PST_UNSUPPORTED' { New-PstCcFinding 'PST_UNSUPPORTED' 'error' 'ANSI PST from Outlook 2002 or older is not supported.'; return }
+        'PST_UNSUPPORTED' { New-PstCcFinding 'PST_UNSUPPORTED' 'error' $Inventory.UnsupportedReason; return }
         'PST_LOCKED' { New-PstCcFinding 'PST_LOCKED' 'error' "Outlook has this file open. Close Outlook, or remove the file from Outlook's folder list, and run again."; return }
+        'PST_NO_ACCESS' { New-PstCcFinding 'PST_NO_ACCESS' 'error' "You don't have permission to read this file."; return }
     }
+    if ($Inventory.Limited) { New-PstCcFinding 'PST_LIMIT' 'error' 'A work or memory limit stopped the scan; counts are incomplete.' }
     if ($Inventory.Damaged) {
-        New-PstCcFinding 'PST_DAMAGED' 'error' ($Inventory.Unreadable.ToString() + ' unreadable items; file structures may be damaged. Run scanpst (Inbox Repair Tool) on a copy.')
+        $damage = $Inventory.DamageReason
+        if ($Inventory.Unreadable -gt 0) { $damage = (Format-PstCcNumber $Inventory.Unreadable) + ' unreadable items; file structures may be damaged.' }
+        if (-not $damage) { $damage = 'The PST file structures could not be read.' }
+        New-PstCcFinding 'PST_DAMAGED' 'error' ($damage + ' Run scanpst (Inbox Repair Tool) on a copy.')
     }
     if ($null -ne $Comparison -and $Comparison.Missing -gt 0) {
         $dates = @($Comparison.MissingList | Where-Object { $null -ne $_.Time } | Sort-Object Time)
         $old = 'unknown'; $new = 'unknown'
         if ($dates.Count -gt 0) { $old = ConvertTo-PstCcLocalDate $dates[0].Time; $new = ConvertTo-PstCcLocalDate $dates[-1].Time }
-        New-PstCcFinding 'MISSING_MAIL' 'error' ($Comparison.Missing.ToString() + ' missing messages, from ' + $old + ' to ' + $new + '.')
+        New-PstCcFinding 'MISSING_MAIL' 'error' ((Format-PstCcNumber $Comparison.Missing) + ' missing messages, from ' + $old + ' to ' + $new + '.')
     }
     if ($null -ne $Comparison -and $Comparison.Cached) {
         New-PstCcFinding 'CACHED_EXPORT_LIKELY' 'warning' 'cached export: Outlook Account Settings: set "Download email for the past" to All, wait for sync, export again.'
@@ -933,18 +1064,18 @@ function Get-PstCcFindings {
     $old = 'unknown'; $new = 'unknown'
     if ($null -ne $Inventory.Oldest) { $old = ConvertTo-PstCcLocalDate $Inventory.Oldest }
     if ($null -ne $Inventory.Newest) { $new = ConvertTo-PstCcLocalDate $Inventory.Newest }
-    New-PstCcFinding 'PST_SUMMARY' 'info' ($Inventory.Items.ToString() + ' items, ' + $Inventory.Folders.Count + ' folders; mail from ' + $old + ' to ' + $new + '.')
+    New-PstCcFinding 'PST_SUMMARY' 'info' ((Format-PstCcNumber $Inventory.Items) + ' items, ' + (Format-PstCcNumber $Inventory.Folders.Count) + ' folders; mail from ' + $old + ' to ' + $new + '.')
     if ($null -ne $Comparison) {
         if ($Comparison.Missing -eq 0) { New-PstCcFinding 'COMPLETE' 'info' 'The PST contains every message from the mailbox snapshot, excluding arrivals after export.' }
-        if ($Comparison.AfterExport -gt 0) { New-PstCcFinding 'AFTER_EXPORT' 'info' ($Comparison.AfterExport.ToString() + ' messages arrived after export.') }
-        if ($Comparison.OnlyInPst -gt 0) { New-PstCcFinding 'ONLY_IN_PST' 'info' ($Comparison.OnlyInPst.ToString() + ' messages are only in the PST.') }
+        if ($Comparison.AfterExport -gt 0) { New-PstCcFinding 'AFTER_EXPORT' 'info' ((Format-PstCcNumber $Comparison.AfterExport) + ' messages arrived after export.') }
+        if ($Comparison.OnlyInPst -gt 0) { New-PstCcFinding 'ONLY_IN_PST' 'info' ((Format-PstCcNumber $Comparison.OnlyInPst) + ' messages are only in the PST.') }
     }
 }
 
 function Get-PstCcVerdict {
     param([object[]]$Findings)
     $codes = @($Findings | ForEach-Object { $_.code })
-    foreach ($c in @('NOT_A_PST', 'PST_UNSUPPORTED', 'PST_LOCKED', 'PST_DAMAGED')) {
+    foreach ($c in @('NOT_A_PST', 'PST_UNSUPPORTED', 'PST_LOCKED', 'PST_NO_ACCESS', 'PST_LIMIT', 'PST_DAMAGED')) {
         if ($c -in $codes) { return @{ Verdict = 'action'; Exit = 2 } }
     }
     if ('MISSING_MAIL' -in $codes) { return @{ Verdict = 'missing'; Exit = 1 } }
@@ -1002,13 +1133,25 @@ function Format-PstCcTable {
     }
 }
 
+function Format-PstCcNumber {
+    param([long]$Value)
+    return $Value.ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-PstCcSize {
+    param([long]$Bytes)
+    $value = [double]$Bytes; $unit = 0
+    while ($value -ge 1024 -and $unit -lt 3) { $value /= 1024; $unit++ }
+    return $value.ToString('N1', [Globalization.CultureInfo]::InvariantCulture) + ' ' + @('B', 'KB', 'MB', 'GB')[$unit]
+}
+
 function Format-PstCcReport {
     param($Report)
     'PST Coverage Check 0.1.0'
     $p = $Report.pst
     if ($p.Contains('items')) {
-        $gb = ([double]$p.size_bytes / 1GB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
-        Format-PstCcText ('PST: ' + $p.path + ' (' + $gb + ' GB, Unicode, ' + $p.items + ' items, ' + $p.folders.Count + ' folders)')
+        Format-PstCcText ('PST: ' + $p.path + ' (' + (Format-PstCcSize $p.size_bytes) + ', Unicode, ' +
+            (Format-PstCcNumber $p.items) + ' items, ' + (Format-PstCcNumber $p.folders.Count) + ' folders)')
         $old = 'unknown'; $new = 'unknown'
         if ($null -ne $p.oldest_mail) { $old = $p.oldest_mail.Substring(0, 10) }
         if ($null -ne $p.newest_mail) { $new = $p.newest_mail.Substring(0, 10) }
@@ -1025,7 +1168,8 @@ function Format-PstCcReport {
             Format-PstCcText ($date + ' ' + (Format-PstCcText $m.folder 24).PadRight(24) + ' ' +
                 (Format-PstCcText $m.from 28).PadRight(28) + ' ' + $m.subject)
         }
-        Format-PstCcText ('In PST: ' + $b.in_pst + ' / missing: ' + $b.missing + ' / arrived after export: ' + $b.after_export + ' / only in PST: ' + $b.only_in_pst)
+        Format-PstCcText ('In PST: ' + (Format-PstCcNumber $b.in_pst) + ' / missing: ' + (Format-PstCcNumber $b.missing) +
+            ' / arrived after export: ' + (Format-PstCcNumber $b.after_export) + ' / only in PST: ' + (Format-PstCcNumber $b.only_in_pst))
     }
     ''
     foreach ($f in $Report.findings) {
@@ -1050,7 +1194,7 @@ function Invoke-PstCcMain {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]$modernTls
             $context = New-PstCcGraphContext $options
             $state = Read-PstCcMailbox $context
-            $comparison = [PstCc010.Matching]::Compare($inventory.Mail, $state.Mail)
+            $comparison = [PstCc010.Matching]::Compare($inventory.Mail, $state.Mail, $inventory.LastWriteUtc)
             $mailbox = ConvertTo-PstCcMailbox $state $comparison
             if ($options.MissingCsv) { Write-PstCcCsv $options.MissingCsv $comparison.MissingList }
         }

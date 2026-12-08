@@ -3,7 +3,7 @@ Set-StrictMode -Version 2.0
 $root = Split-Path -Parent $PSScriptRoot
 $tool = Join-Path $root 'PstCoverageCheck.ps1'
 . $tool
-Initialize-PstCcReader
+$readerLoadOutput = @(& { Initialize-PstCcReader } 3>&1)
 # Loading twice must preserve the already compiled versioned type.
 . $tool
 Initialize-PstCcReader
@@ -133,7 +133,8 @@ namespace PstCcTests010 {
   public static byte[] Build(int encoding,int damage,int propertyCase) {
    // damage: 1 block CRC, 2 NBT cycle, 3 folder cycle, 4 property BTH cycle,
    // 5 block BID, 6 header CRC, 7 exaggerated XBLOCK, 8 truncated file,
-   // 9 data-tree cycle, 10 BBT cycle.
+   // 9 data-tree cycle, 10 BBT cycle, 11 contents CRC, 12 hierarchy CRC,
+   // 13 message CRC plus hierarchy CRC, 14 both table CRCs.
     uint[] nids=propertyCase==13 ? new uint[]{0x21,0x8022,0x802d,0x802e,0x200004,0x200024} :
      new uint[]{0x21,0x8022,0x802d,0x802e,0x200004};
    byte[] entry=new byte[24]; W32(entry,20,0x8022);
@@ -155,6 +156,18 @@ namespace PstCcTests010 {
     if(propertyCase==9) values[5]=BitConverter.GetBytes(-1L);
     if(propertyCase==10) values[5]=BitConverter.GetBytes(Int64.MaxValue);
     if(propertyCase==12) { values[5]=new byte[8]; types[2]=31; }
+    // Each sender field may be malformed independently; SMTP precedes the legacy address.
+    if(propertyCase>=14 && propertyCase<=17) {
+     values[3]=Encoding.Unicode.GetBytes("Sender"); values[4]=Encoding.Unicode.GetBytes("legacy@example.test");
+     values[8]=Encoding.Unicode.GetBytes("smtp@example.test");
+     if(propertyCase<=16) values[propertyCase==14 ? 3 : (propertyCase==15 ? 8 : 4)]=new byte[]{97,98,99};
+     if(propertyCase==16) values[8]=new byte[0];
+    }
+    if(propertyCase==18) values[1]=new byte[]{97,98,99};
+    if(propertyCase==19) values[5]=new byte[]{97,98,99};
+    if(propertyCase==20) values[0]=new byte[]{97,98,99};
+    if(propertyCase==21) values[7]=new byte[]{97,98,99};
+    if(propertyCase==22) { values[3]=Encoding.Unicode.GetBytes("Name"); values[4]=Encoding.Unicode.GetBytes("legacy@example.test"); }
     byte[] msg=Pc(tags,types,values);
    if(damage==4) {
     byte[] index=new byte[6]; W32(index,2,32);
@@ -165,6 +178,12 @@ namespace PstCcTests010 {
     Pc(new ushort[]{0x3001},new ushort[]{31},new byte[][]{Encoding.Unicode.GetBytes("Top")}),
      Tc(damage==3 ? new uint[]{0x8022} : new uint[0]),Tc(propertyCase==13 ? new uint[]{0x200004,0x200024} : new uint[]{0x200004}),msg };
     if(propertyCase==13) payload.Add(msg);
+    if(propertyCase==23) {
+     nids=new uint[]{0x21,0x8022,0x802d,0x802e,0x8042,0x804d,0x804e,0x200004};
+     payload[2]=Tc(new uint[]{0x8042}); payload[3]=Tc(new uint[0]); payload.RemoveAt(4);
+     payload.Add(Pc(new ushort[]{0x3001},new ushort[]{31},new byte[][]{Encoding.Unicode.GetBytes("\u05d3\u05d5\u05d0\u05e8 \ud83d\ude00")}));
+     payload.Add(Tc(new uint[0])); payload.Add(Tc(new uint[]{0x200004})); payload.Add(msg);
+    }
     byte[] file=new byte[12288]; int at=4096; int[] offsets=new int[nids.Length], sizes=new int[nids.Length];
     for(int j=0;j<nids.Length;j++) {
     byte[] data=(byte[])payload[j].Clone();
@@ -191,7 +210,9 @@ namespace PstCcTests010 {
    foreach(int page in new int[]{nb,bb}) W32(file,page+500,Crc(file,page,496));
    file[0]=0x21; file[1]=0x42; file[2]=0x44; file[3]=0x4e; W16(file,8,0x4d53); W16(file,10,23);
    W64(file,0xb8,(ulong)file.Length); W64(file,0xd8,1); W64(file,0xe0,(ulong)nb); W64(file,0xe8,2); W64(file,0xf0,(ulong)bb); file[0x201]=(byte)encoding;
-   if(damage==1) file[offsets[4]+20]^=255;
+   if(damage==1 || damage==13) file[offsets[4]+20]^=255;
+   if(damage==11 || damage==14) file[offsets[3]+20]^=255;
+   if(damage==12 || damage==13 || damage==14) file[offsets[2]+20]^=255;
    if(damage==5) { int full=(sizes[4]+79)/64*64; file[offsets[4]+full-8]^=4; }
    if(damage==7 || damage==9) {
     // Store points to a forged internal block with a wildly inflated count.
@@ -202,6 +223,31 @@ namespace PstCcTests010 {
    }
    W32(file,4,Crc(file,8,471)); if(damage==6) file[64]^=1;
    if(damage==8) Array.Resize(ref file,6000);
+   return file;
+  }
+  public static byte[] OversizedSender(ushort tag) {
+   byte[] file=Build(0,0,17); Array.Resize(ref file,2097152);
+   int nb=8192, bb=8704;
+   int msg=(int)BitConverter.ToUInt64(file,bb+4*24+8);
+   int pm=BitConverter.ToUInt16(file,msg);
+   int records=BitConverter.ToUInt16(file,msg+pm+4+9*2);
+   for(int j=0;j<9;j++) if(BitConverter.ToUInt16(file,msg+records+j*8)==tag) W32(file,msg+records+j*8+4,0x671f);
+   if(tag==0x0c1f) for(int j=0;j<9;j++) if(BitConverter.ToUInt16(file,msg+records+j*8)==0x5d01) W32(file,msg+records+j*8+4,0);
+   // A shared 8176-byte leaf repeated 129 times exceeds the per-value ceiling.
+   byte[] x=new byte[8+129*8]; x[0]=1; x[1]=1; W16(x,2,129); W32(x,4,129*8176);
+   for(int j=0;j<129;j++) W64(x,8+j*8,24);
+   byte[] sub=new byte[32]; sub[0]=2; W16(sub,2,1); W64(sub,8,0x671f); W64(sub,16,30);
+   byte[][] data={new byte[8176],x,sub}; ulong[] bids={24,30,34}; int at=12288;
+   for(int j=0;j<data.Length;j++) {
+    int full=(data[j].Length+79)/64*64; Buffer.BlockCopy(data[j],0,file,at,data[j].Length);
+    W16(file,at+full-16,data[j].Length); W32(file,at+full-12,Crc(data[j],0,data[j].Length)); W64(file,at+full-8,bids[j]);
+    int rec=bb+(5+j)*24; W64(file,rec,bids[j]); W64(file,rec+8,(ulong)at); W16(file,rec+16,data[j].Length); at+=full;
+   }
+   W64(file,nb+4*32+16,34); file[bb+488]=8;
+   int size=BitConverter.ToUInt16(file,bb+4*24+16), msgFull=(size+79)/64*64;
+   W32(file,msg+msgFull-12,Crc(file,msg,size));
+   foreach(int page in new int[]{nb,bb}) W32(file,page+500,Crc(file,page,496));
+   W64(file,0xb8,(ulong)file.Length); W32(file,4,Crc(file,8,471));
    return file;
   }
  }
@@ -216,6 +262,22 @@ $env:PSTCC_GRAPH_BASE = ''; $env:PSTCC_TEST_TOKEN = ''
 try {
     $pstPath = Join-Path $scratch 'tiny.pst'
     [IO.File]::WriteAllBytes($pstPath, [PstCcTests010.Fixture]::Build(0, 0))
+    Test-Case 'reader compilation emits no output or PowerShell 7 obsolete warnings' {
+        Assert-Equal $readerLoadOutput.Count 0
+    }
+    Test-Case 'dot-sourcing preserves console encoding and TLS settings' {
+        $encoding = [Console]::OutputEncoding; $protocol = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Console]::OutputEncoding = [Text.Encoding]::ASCII
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            . $tool
+            Assert-Equal ([Console]::OutputEncoding.CodePage) ([Text.Encoding]::ASCII.CodePage)
+            Assert-Equal ([Net.ServicePointManager]::SecurityProtocol) ([Net.SecurityProtocolType]::Tls12)
+        } finally {
+            [Net.ServicePointManager]::SecurityProtocol = $protocol
+            [Console]::OutputEncoding = $encoding
+        }
+    }
     Test-Case 'manual argument parsing and switches' {
         $o = Read-PstCcArguments @('-Pst', $pstPath, '-Json', '-Mailbox', '-Tenant', 'consumers')
         Assert-True ($o.Json -and $o.Mailbox); Assert-Equal $o.Tenant 'consumers'
@@ -403,6 +465,90 @@ try {
         Assert-Equal $ctx.Access 'synthetic-access'; Assert-Equal $ctx.Refresh 'synthetic-refresh'
         Assert-True (-not $capturedErr.ToString().Contains('synthetic-access'))
         Assert-True (-not $capturedErr.ToString().Contains('synthetic-device'))
+    }
+    Test-Case 'devicecode and token retry transient failures with fresh per-request budgets' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            $script:requests++
+            if ($script:requests -le 3) {
+                if ($script:retryMode -eq 'timeout') { throw (New-Object Net.WebException('synthetic timeout', [Net.WebExceptionStatus]::Timeout)) }
+                return @{ Status = [int]$script:retryMode; Headers = @{}; Body = $null }
+            }
+            return @{ Status = 200; Headers = @{}; Body = @{ access_token = 'synthetic' } }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        foreach ($endpoint in @('devicecode', 'token')) {
+            foreach ($mode in @('0', '500', '502', '504', 'timeout')) {
+                $script:requests = 0; $script:retryMode = $mode; $script:delays.Clear()
+                $r = Request-PstCcOAuth $ctx $endpoint @{ client_id = 'synthetic' }
+                Assert-Equal $r.Status 200; Assert-Equal $script:requests 4
+                Assert-Equal ($script:delays -join ',') '2,4,8'
+            }
+        }
+    }
+    Test-Case 'OAuth throttles honor Retry-After and stop at eight retries; other failures stop at three' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            $script:requests++
+            return @{ Status = $script:status; Headers = @{ 'Retry-After' = '999' }; Body = $null }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        foreach ($endpoint in @('devicecode', 'token')) {
+            foreach ($status in @(0, 500, 429, 503)) {
+                $script:status = $status; $script:requests = 0; $script:delays.Clear()
+                $r = Request-PstCcOAuth $ctx $endpoint @{}
+                Assert-Equal $r.Status $status
+                if ($status -in @(429, 503)) {
+                    Assert-Equal $script:requests 9; Assert-Equal $script:delays.Count 8
+                    Assert-Equal (@($script:delays | Select-Object -Unique) -join ',') '120'
+                } else {
+                    Assert-Equal $script:requests 4; Assert-Equal ($script:delays -join ',') '2,4,8'
+                }
+            }
+        }
+    }
+    Test-Case 'phone sign-in survives devicecode blips and resets retries for each token poll' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            if ($Url.EndsWith('/devicecode')) {
+                $script:deviceRequests++
+                if ($script:deviceRequests -le 2) { return @{ Status = 0; Body = $null } }
+                return @{ Status = 200; Body = @{ device_code = 'synthetic'; message = 'Synthetic sign-in'; interval = 1; expires_in = 900 } }
+            }
+            $script:polls++
+            switch ($script:polls % 4) {
+                1 { throw (New-Object TimeoutException) }
+                2 { return @{ Status = 500; Body = $null } }
+                3 { return @{ Status = 0; Body = $null } }
+            }
+            if ($script:polls -eq 4) { return @{ Status = 400; Body = @{ error = 'authorization_pending' } } }
+            return @{ Status = 200; Body = @{ access_token = 'synthetic-access' } }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        $script:deviceRequests = 0; $script:polls = 0; $script:delays.Clear()
+        $savedErr = [Console]::Error; $err = New-Object IO.StringWriter
+        try { [Console]::SetError($err); Connect-PstCcGraph $ctx }
+        finally { [Console]::SetError($savedErr); $err.Dispose() }
+        Assert-Equal $ctx.Access 'synthetic-access'; Assert-Equal $script:deviceRequests 3; Assert-Equal $script:polls 8
+        Assert-Equal ($script:delays -join ',') '2,4,1,2,4,8,1,2,4,8'
+    }
+    Test-Case 'declined and expired sign-in responses stop immediately without request retries' {
+        $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
+            param($Method, $Url, $Body, $Headers, $OAuth)
+            if ($Url.EndsWith('/devicecode')) {
+                return @{ Status = 200; Body = @{ device_code = 'synthetic'; message = 'Synthetic sign-in'; interval = 1 } }
+            }
+            $script:polls++
+            return @{ Status = 400; Body = @{ error = $script:oauthError } }
+        } { param($Seconds) [void]$script:delays.Add([int]$Seconds) }
+        $savedErr = [Console]::Error; $err = New-Object IO.StringWriter
+        try {
+            [Console]::SetError($err)
+            foreach ($errorName in @('authorization_declined', 'access_denied', 'expired_token')) {
+                $script:oauthError = $errorName; $script:polls = 0; $script:delays.Clear()
+                Assert-Failure { Connect-PstCcGraph $ctx } 4
+                Assert-Equal $script:polls 1; Assert-Equal ($script:delays -join ',') '1'
+                if ($errorName -eq 'expired_token') { Assert-Equal $script:PstCcFailureMessage 'sign-in code expired' }
+                else { Assert-Equal $script:PstCcFailureMessage 'sign-in was declined' }
+            }
+        } finally { [Console]::SetError($savedErr); $err.Dispose() }
     }
     Test-Case 'pagination follows allowed links and rejects repeated links and external hosts' {
         $ctx = New-PstCcGraphContext @{ GraphBase = ''; Tenant = 'common' } {
@@ -656,6 +802,75 @@ try {
             Assert-True ($f[0].message.Contains('scanpst')); Assert-True ($f[0].message.Contains('copy'))
         }
     }
+    Test-Case 'unknown encryption is unsupported before CRC checking and names its hex value' {
+        foreach ($crypt in @(3, 5, 255)) {
+            $bytes = [PstCcTests010.Fixture]::Build(0, 6)
+            $bytes[0x201] = [byte]$crypt
+            Assert-Equal ([PstCc010.Reader]::HeaderStatus($bytes)) 'PST_UNSUPPORTED'
+            $inv = [PstCc010.Reader]::ScanBytes($bytes)
+            Assert-Equal $inv.Error 'PST_UNSUPPORTED'; Assert-True (-not $inv.Damaged)
+            Assert-Equal $inv.UnsupportedReason ('unknown encryption method 0x' + $crypt.ToString('X2'))
+            $f = @(Get-PstCcFindings $inv $null $null)
+            Assert-Equal $f.Count 1; Assert-Equal $f[0].code 'PST_UNSUPPORTED'
+            Assert-Equal (Get-PstCcVerdict $f).Exit 2
+        }
+    }
+    Test-Case 'contents and hierarchy failures name every lost structure without unreadable placeholders' {
+        foreach ($damage in @(11, 12, 14)) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, $damage))
+            Assert-True $inv.Damaged; Assert-Equal $inv.Unreadable 0
+            Assert-Equal $inv.Folders.Count 1; Assert-Equal $inv.Folders[0].Unreadable 0
+            if ($damage -eq 12) { Assert-Equal $inv.Items 1 } else { Assert-Equal $inv.Items 0 }
+            $f = @(Get-PstCcFindings $inv $null $null)
+            Assert-True (-not $f[0].message.Contains('unreadable'))
+            Assert-True ($f[0].message.Contains('could not be read'))
+            Assert-True ($f[0].message.Contains('scanpst'))
+            if ($damage -in @(11, 14)) { Assert-True ($f[0].message.Contains('contents of folder (top)')) }
+            if ($damage -in @(12, 14)) { Assert-True ($f[0].message.Contains('hierarchy of folder (top)')) }
+        }
+    }
+    Test-Case 'damage findings combine item count and structural reasons and use the singular' {
+        $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 13))
+        Assert-True $inv.Damaged; Assert-Equal $inv.Unreadable 1
+        $f = @(Get-PstCcFindings $inv $null $null)
+        Assert-True ($f[0].message.Contains('1 unreadable item;'))
+        Assert-True (-not $f[0].message.Contains('1 unreadable items'))
+        Assert-True ($f[0].message.Contains('hierarchy of folder (top) could not be read'))
+        $inv.Unreadable = 3
+        $f = @(Get-PstCcFindings $inv $null $null)
+        Assert-True ($f[0].message.Contains('3 unreadable items;'))
+        Assert-True ($f[0].message.Contains('hierarchy of folder (top) could not be read'))
+    }
+    Test-Case 'malformed sender fields are absent and SMTP takes precedence over the legacy address' {
+        $expected = @('smtp@example.test', 'Sender <legacy@example.test>', 'Sender', 'Sender <smtp@example.test>', 'Name <legacy@example.test>')
+        $cases = @(14, 15, 16, 17, 22)
+        for ($i = 0; $i -lt $cases.Count; $i++) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 0, $cases[$i]))
+            Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0
+            Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+            Assert-Equal $inv.Mail[0].From $expected[$i]
+        }
+    }
+    Test-Case 'oversized display-only sender values are absent without stopping the scan' {
+        foreach ($tag in @(0x0c1a, 0x5d01, 0x0c1f)) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::OversizedSender($tag))
+            Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0
+            Assert-True (-not $inv.Damaged); Assert-True (-not $inv.Limited)
+            if ($tag -eq 0x0c1a) { Assert-Equal $inv.Mail[0].From 'smtp@example.test' }
+            elseif ($tag -eq 0x5d01) { Assert-Equal $inv.Mail[0].From 'Sender <legacy@example.test>' }
+            else { Assert-Equal $inv.Mail[0].From 'Sender' }
+        }
+    }
+    Test-Case 'malformed property payloads are absent while the readable message PC still counts' {
+        foreach ($propertyCase in @(18, 19, 20, 21)) {
+            $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 0, $propertyCase))
+            Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-True (-not $inv.Damaged)
+            if ($propertyCase -eq 18) { Assert-Equal $inv.Mail[0].Subject '' }
+            if ($propertyCase -eq 19) { Assert-Equal $inv.Mail[0].Time $null }
+            if ($propertyCase -eq 20) { Assert-Equal $inv.Folders[0].Classes['IPM.Note'] 1 }
+            if ($propertyCase -eq 21) { Assert-Equal $inv.Mail[0].Id '' }
+        }
+    }
     Test-Case 'PT_I8 size is never read and odd-typed properties are absent without unreadable counts' {
         $inv = [PstCc010.Reader]::ScanBytes([PstCcTests010.Fixture]::Build(0, 0, 1))
         Assert-Equal $inv.Items 1; Assert-Equal $inv.Unreadable 0; Assert-True (-not $inv.Damaged)
@@ -788,20 +1003,59 @@ try {
         Assert-Equal $lines[-1] 'Verdict: ok'
         foreach ($line in $lines) { Assert-True ($line.Length -le 120) }
     }
-    Test-Case 'entry point returns JSON and exit 0; usage is one fixed stderr line and no stdout' {
+    Test-Case 'main writes only report JSON to the success stream; usage is one fixed stderr line' {
         $savedOut = [Console]::Out; $savedErr = [Console]::Error
         $out = New-Object IO.StringWriter; $err = New-Object IO.StringWriter
         try {
             [Console]::SetOut($out); [Console]::SetError($err)
-            $code = Invoke-PstCcMain @('-Pst', $pstPath, '-Json')
+            $code = -1
+            $output = @(Invoke-PstCcMain @('-Pst', $pstPath, '-Json') ([ref]$code))
             Assert-Equal $code 0
-            $j = ConvertFrom-Json -InputObject $out.ToString()
+            Assert-Equal $output.Count 1; Assert-Equal $out.ToString() ''
+            $j = ConvertFrom-Json -InputObject $output[0]
             Assert-Equal $j.tool 'PstCoverageCheck'; Assert-Equal $j.pst.items 1; Assert-Equal $err.ToString() ''
             [void]$out.GetStringBuilder().Clear()
-            $code = Invoke-PstCcMain @('-Pst', $pstPath, '-Json', '-Json')
-            Assert-Equal $code 3; Assert-Equal $out.ToString() ''
+            $output = @(Invoke-PstCcMain @('-Pst', $pstPath, '-Json', '-Json') ([ref]$code))
+            Assert-Equal $code 3; Assert-Equal $output.Count 0; Assert-Equal $out.ToString() ''
             Assert-True ($err.ToString() -match '^Error: [^\r\n]+\r?\n$')
         } finally { [Console]::SetOut($savedOut); [Console]::SetError($savedErr) }
+    }
+    Test-Case 'in-session script capture, JSON piping, redirection and text output preserve Unicode and process settings' {
+        $unicodePath = Join-Path $scratch 'unicode.pst'
+        [IO.File]::WriteAllBytes($unicodePath, [PstCcTests010.Fixture]::Build(0, 0, 23))
+        $name = ([string][char]0x05d3) + [char]0x05d5 + [char]0x05d0 + [char]0x05e8 + ' ' + [char]::ConvertFromUtf32(0x1f600)
+        $encoding = [Console]::OutputEncoding; $protocol = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Console]::OutputEncoding = [Text.Encoding]::ASCII
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::SystemDefault
+            $x = & $tool -Pst $unicodePath -Json
+            Assert-Equal $LASTEXITCODE 0; Assert-True ($x -is [string])
+            $j = ConvertFrom-Json -InputObject $x
+            Assert-Equal $j.tool 'PstCoverageCheck'; Assert-Equal $j.pst.items 1
+            Assert-Equal $j.pst.folders[0].path $name
+            $j = & $tool -Pst $unicodePath -Json | ConvertFrom-Json
+            Assert-Equal $j.pst.folders[0].path $name
+            $redirected = Join-Path $scratch 'out.json'
+            & $tool -Pst $unicodePath -Json > $redirected
+            $j = Get-Content -LiteralPath $redirected -Raw | ConvertFrom-Json
+            Assert-Equal $j.pst.folders[0].path $name
+            $text = @(& $tool -Pst $unicodePath)
+            Assert-Equal $text[-1] 'Verdict: ok'; Assert-True (($text -join "`n").Contains($name))
+            Assert-Equal ([Console]::OutputEncoding.CodePage) ([Text.Encoding]::ASCII.CodePage)
+            Assert-Equal ([Net.ServicePointManager]::SecurityProtocol) ([Net.SecurityProtocolType]::SystemDefault)
+            $savedErr = [Console]::Error; $err = New-Object IO.StringWriter
+            try {
+                [Console]::SetError($err)
+                $output = @(& $tool -Pst $unicodePath -Json -Json)
+                Assert-Equal $LASTEXITCODE 3; Assert-Equal $output.Count 0
+                Assert-True ($err.ToString() -match '^Error: [^\r\n]+\r?\n$')
+            } finally { [Console]::SetError($savedErr); $err.Dispose() }
+            Assert-Equal ([Console]::OutputEncoding.CodePage) ([Text.Encoding]::ASCII.CodePage)
+            Assert-Equal ([Net.ServicePointManager]::SecurityProtocol) ([Net.SecurityProtocolType]::SystemDefault)
+        } finally {
+            [Net.ServicePointManager]::SecurityProtocol = $protocol
+            [Console]::OutputEncoding = $encoding
+        }
     }
 } finally {
     $env:PSTCC_GRAPH_BASE = $oldBase; $env:PSTCC_TEST_TOKEN = $oldToken

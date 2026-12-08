@@ -38,6 +38,17 @@ pwsh -NoProfile -File .\PstCoverageCheck.ps1 -Pst '.\mail.pst' -Mailbox -Json
 
 Use `-Tenant organizations`, `-Tenant consumers`, or your tenant ID or domain if you need to restrict sign-in. `-Tenant` and `-MissingCsv` require `-Mailbox`. Relative paths use your current folder; `~` uses your home folder; a single leading slash uses the current drive's root. Quote paths containing spaces.
 
+If the `-Pst` value starts with `-`, prefix it with `.\`: use `-Pst '.\-backup.pst'`. Quoting `'-backup.pst'` alone still looks like an option to the argument parser.
+
+JSON and text use PowerShell's success stream, so in-session capture, pipelines and redirection work:
+
+```powershell
+$report = & .\PstCoverageCheck.ps1 -Pst '.\mail.pst' -Json | ConvertFrom-Json
+.\PstCoverageCheck.ps1 -Pst '.\mail.pst' -Json > .\report.json
+```
+
+Process output from `powershell -File` uses UTF-8, including Unicode folder names. In-session `>` uses your shell's normal file encoding (UTF-16LE in Windows PowerShell 5.1; UTF-8 in PowerShell 7). Dot-sourcing loads functions without changing console encoding or TLS settings; running the script restores both settings before returning.
+
 ## Microsoft sign-in
 
 With `-Mailbox`, Microsoft gives you a code and a sign-in address. Open that address, enter the code, and choose the account whose mailbox you exported. Sign-in instructions go to stderr, including when you request JSON.
@@ -46,7 +57,7 @@ The consent screen names **Microsoft Graph Command Line Tools**, the Microsoft p
 
 Access and refresh tokens stay in process memory and are discarded when the run finishes. There is no saved sign-in cache. Each new run signs in again.
 
-If the account-name lookup fails, comparison continues and JSON reports `mailbox.account` as `null`. The connection uses the system proxy with default credentials. Connection failures and 100-second request timeouts get three retries with waits of 2, 4 and 8 seconds.
+If the account-name lookup fails, comparison continues and JSON reports `mailbox.account` as `null`. The connection uses the system proxy with default credentials. Sign-in requests (the initial device code and each token poll), token refresh and Graph listing requests retry connection failures, 100-second request timeouts and other 5xx responses three times, waiting 2, 4 and 8 seconds. HTTP 429 and 503 instead use `Retry-After` (default 10 seconds, capped at 120), up to eight retries per request. Declined and expired sign-in responses stop immediately. The optional account-name lookup carries on immediately after any failure.
 
 ## Reading the report
 
@@ -59,7 +70,7 @@ With `-Mailbox`, the report adds a missing-mail table, up to 20 recent examples,
 - **Arrived after export:** unmatched mail newer than the newest PST mail date at or before the file's last-write time plus one day. This ignores junk far-future dates. Without an eligible PST mail date, nothing enters this bucket. Message dates and file modification times do not establish the actual export-completion time.
 - **Only in PST:** unmatched PST mail, which may have been deleted from the mailbox or come from another account.
 
-Findings follow the tables. A likely cached export means every missing message predates the oldest PST mail. In Outlook, open Account Settings, change **Download email for the past** to **All**, wait for synchronization to finish, and export again. If the PST is damaged, run **scanpst (Inbox Repair Tool) on a copy** and check that copy again. An unreadable message is counted separately; the tool keeps scanning. Structural failures name the failed structure. Close Outlook before scanning: a PST open for writing is reported as `PST_LOCKED`, even if its writer allows shared access.
+Findings follow the tables. A likely cached export means every missing message predates the oldest PST mail. In Outlook, open Account Settings, change **Download email for the past** to **All**, wait for synchronization to finish, and export again. If the PST is damaged, run **scanpst (Inbox Repair Tool) on a copy** and check that copy again. An unreadable message is counted separately; the tool keeps scanning. Failed contents and hierarchy tables name the folder without adding an unreadable item. If both structures and messages failed, the finding includes both. Close Outlook before scanning: a PST open for writing is reported as `PST_LOCKED`, even if its writer allows shared access.
 
 The final verdict is `ok`, `check`, `missing`, or `action`. An offline `ok` means the PST was read successfully; a mailbox comparison supplies the evidence about missing mailbox mail. A changing mailbox can produce a warning, so check again after activity settles if needed.
 
@@ -79,7 +90,7 @@ Usage and Graph failures produce a fixed `Error:` line on stderr and no report o
 
 ## Limits and privacy
 
-Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST (including version 36/37), Windows Information Protection protected PST, `.olm`, shared mailboxes, Exchange Online Archive, and a separate calendar/contact/task comparison are outside its scope. Missing or unexpected property types are treated as absent; invalid or post-year-9000 dates appear as unknown. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
+Version 0.1 reads version-23 Unicode PST files with none, permute, or cyclic encoding. ANSI PST, OST (including version 36/37), Windows Information Protection protected PST, unknown encryption methods, `.olm`, shared mailboxes, Exchange Online Archive, and a separate calendar/contact/task comparison are outside its scope. Missing, unexpected or malformed property values are treated as absent, including oversized display-only sender fields; invalid or post-year-9000 dates appear as unknown. Sender addresses prefer the SMTP property, falling back to the legacy sender address. A fallback subject-and-second match is less precise than a message ID. Matching duplicate IDs uses their counts.
 
 The reader streams disk blocks and keeps matching metadata in memory. Its design targets 50 GB files and 500,000 messages; performance has not yet been measured. Safety limits include a depth of 64, 8 KB physical blocks, one million block references per node, 1 MB per requested property value, two million items, 100,000 folders, folder paths of 16,384 characters, and 134,217,728 retained text characters. Decoded blocks have a work budget of 16 times the file size plus 256 MB; shared blocks count on every read. Work or memory ceilings stop the scan with `PST_LIMIT`, exit 2, and partial counts that can still be compared. Graph pages are processed as they arrive, retaining only matching and report metadata. The Graph listing also has depth, page, folder, item, and response-size limits.
 

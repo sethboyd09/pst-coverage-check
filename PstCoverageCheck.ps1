@@ -1,6 +1,5 @@
 # PST Coverage Check 0.1.0. Dot-source to load the offline testable functions.
 # No param block: manual parsing gives the same fixed usage errors in both shells.
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 
 function Initialize-PstCcReader {
     if ($null -ne ('PstCc010.Reader' -as [type])) { return }
@@ -31,7 +30,9 @@ namespace PstCc010 {
         public SortedDictionary<string,long> Classes = new SortedDictionary<string,long>(StringComparer.Ordinal);
     }
     public sealed class Inventory {
-        public string Error = "", UnsupportedReason = "", DamageReason = "", Encryption = "none", DisplayName = "";
+        public string Error = "", UnsupportedReason = "", Encryption = "none", DisplayName = "";
+        public List<string> DamageReasons = new List<string>();
+        public string DamageReason { get { return String.Join("; ",DamageReasons.ToArray()); } }
         public bool Damaged, Limited;
         public long Size, Items, MailItems, Unreadable;
         public DateTime? Oldest, Newest;
@@ -124,6 +125,7 @@ namespace PstCc010 {
         }
     }
     // Abort also bounds slow response bodies, beyond HttpWebRequest's initial timeout.
+#pragma warning disable
     public sealed class RequestDeadline : IDisposable {
         readonly Timer timer;
         public RequestDeadline(WebRequest request,int milliseconds) {
@@ -131,6 +133,7 @@ namespace PstCc010 {
         }
         public void Dispose() { timer.Dispose(); }
     }
+#pragma warning restore
     // Small JSON reader shared by both shells. Strings never undergo date coercion.
     public sealed class JsonReader {
         readonly string text; int at;
@@ -224,7 +227,8 @@ namespace PstCc010 {
         DateTime lastProgress = DateTime.UtcNow;
         bool progress;
         const int MaxBlocksPerNode = 1048576, MaxValue = 1048576;
-        sealed class LimitException : Exception { }
+        class LimitException : Exception { }
+        sealed class ValueLimitException : LimitException { }
         static void Limit(bool b) { if (!b) throw new LimitException(); }
         sealed class Node { public ulong Data, Sub; }
         sealed class Block { public ulong Bid, Offset; public int Size; }
@@ -265,7 +269,7 @@ namespace PstCc010 {
                 Node n = R.Subnode(N.Sub,hnid);
                 List<Block> p = R.DataParts(n.Data);
                 long total = 0;
-                foreach (Block b in p) { total += b.Size; Limit(total <= MaxValue); }
+                foreach (Block b in p) { total += b.Size; if(total>MaxValue) throw new ValueLimitException(); }
                 byte[] v = new byte[(int)total]; int at = 0;
                 foreach (Block b in p) { byte[] a = R.ReadBlock(b); Buffer.BlockCopy(a,0,v,at,a.Length); at += a.Length; }
                 return v;
@@ -333,7 +337,7 @@ namespace PstCc010 {
             int ver=U16(h,10);
             if(ver==14 || ver==15 || ver==36 || ver==37) return "PST_UNSUPPORTED";
             if(ver!=23) return "NOT_A_PST";
-            if(h.Length>0x201 && h[0x201]==0x10) return "PST_UNSUPPORTED";
+            if(h.Length>0x201 && h[0x201]>2) return "PST_UNSUPPORTED";
             if(h.Length<564 || Crc(h,8,471)!=U32(h,4)) return "PST_DAMAGED";
             return "";
         }
@@ -460,22 +464,30 @@ namespace PstCc010 {
             return h.Value(p.Value);
         }
         string Text(Heap h,Dictionary<ushort,Prop> pc,ushort id) {
-            Prop p; if(!pc.TryGetValue(id,out p)) return "";
-            if(p.Type!=31 && p.Type!=30) return "";
-            byte[] b=h.Value(p.Value);
-            if(p.Type==31) { Need(b.Length%2==0); return Encoding.Unicode.GetString(b).TrimEnd('\0'); }
-            Encoding encoding;
-            try { encoding=Encoding.GetEncoding(1252); }
-            catch(ArgumentException) { encoding=Encoding.GetEncoding(28591); }
-            catch(NotSupportedException) { encoding=Encoding.GetEncoding(28591); }
-            return encoding.GetString(b).TrimEnd('\0');
+            try {
+                Prop p; if(!pc.TryGetValue(id,out p)) return "";
+                if(p.Type!=31 && p.Type!=30) return "";
+                byte[] b=h.Value(p.Value);
+                if(p.Type==31) { Need(b.Length%2==0); return Encoding.Unicode.GetString(b).TrimEnd('\0'); }
+                Encoding encoding;
+                try { encoding=Encoding.GetEncoding(1252); }
+                catch(ArgumentException) { encoding=Encoding.GetEncoding(28591); }
+                catch(NotSupportedException) { encoding=Encoding.GetEncoding(28591); }
+                return encoding.GetString(b).TrimEnd('\0');
+            } catch(ValueLimitException) {
+                // Display-only senders may be discarded; global work/memory limits still stop the scan.
+                if(id==0x0c1a || id==0x5d01 || id==0x0c1f) return "";
+                throw;
+            } catch(InvalidDataException) { return ""; }
         }
         DateTime? Time(Heap h,Dictionary<ushort,Prop> pc,ushort id) {
-            Prop p; if(!pc.TryGetValue(id,out p) || p.Type!=0x40) return null;
-            byte[] b=h.Value(p.Value); Need(b.Length==8);
-            long ft=BitConverter.ToInt64(b,0); if(ft<=0) return null;
-            try { DateTime dt=DateTime.FromFileTimeUtc(ft); return dt.Year>9000 ? (DateTime?)null : dt; }
-            catch(ArgumentOutOfRangeException) { return null; }
+            try {
+                Prop p; if(!pc.TryGetValue(id,out p) || p.Type!=0x40) return null;
+                byte[] b=h.Value(p.Value); Need(b.Length==8);
+                long ft=BitConverter.ToInt64(b,0); if(ft<=0) return null;
+                try { DateTime dt=DateTime.FromFileTimeUtc(ft); return dt.Year>9000 ? (DateTime?)null : dt; }
+                catch(ArgumentOutOfRangeException) { return null; }
+            } catch(InvalidDataException) { return null; }
         }
         List<uint> Rows(uint nid) {
             Heap h=new Heap(this,GetNode(nid),0x7c); byte[] info=h.Hid(h.Root);
@@ -522,7 +534,12 @@ namespace PstCc010 {
         void Damage(Folder f) {
             result.Damaged=true;
             if(f!=null) { f.Unreadable++; result.Unreadable++; }
-            else if(result.DamageReason.Length==0) result.DamageReason="The PST folder tree or B-trees could not be read.";
+            else DamageStructure("the PST folder tree or B-trees could not be read");
+        }
+        void DamageStructure(string reason) {
+            result.Damaged=true;
+            Retain(reason.Length);
+            result.DamageReasons.Add(reason);
         }
         void Retain(long count) {
             Limit(count>=0 && retainedCharacters<=retainedLimit-count);
@@ -567,10 +584,18 @@ namespace PstCc010 {
                 Limit(path.Length<=16384); Retain(path.Length);
                 Folder f=new Folder { Path=path }; List<uint> contents=null;
                 try { contents=Rows((nid&~31U)|14U); }
-                catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(f); }
-                if(!top || contents==null || contents.Count>0) result.Folders.Add(f);
+                catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; }
+                catch { DamageStructure("the contents of folder "+path+" could not be read"); }
+                bool listed=!top || contents==null || contents.Count>0;
+                if(listed) result.Folders.Add(f);
                 if(contents!=null) foreach(uint id in contents) Item(id,f);
-                List<uint> children=Rows((nid&~31U)|13U);
+                List<uint> children;
+                try { children=Rows((nid&~31U)|13U); }
+                catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; }
+                catch {
+                    if(!listed) result.Folders.Add(f);
+                    DamageStructure("the hierarchy of folder "+path+" could not be read"); return;
+                }
                 foreach(uint child in children) WalkFolder(child,top ? "" : path,depth+1,false);
             } catch(LimitException) { throw; } catch(OutOfMemoryException) { throw; } catch { Damage(null); }
         }
@@ -579,16 +604,18 @@ namespace PstCc010 {
                 byte[] h=Read(0,(int)Math.Min(length,564)); string status=HeaderStatus(h);
                 if(status=="NOT_A_PST" || status=="PST_UNSUPPORTED") {
                     result.Error=status;
+                    if(status=="NOT_A_PST") return result;
                     int ver=U16(h,10);
-                    result.UnsupportedReason=ver==36 || ver==37 ? "OST format is not supported." :
-                        (ver==14 || ver==15 ? "ANSI PST from Outlook 2002 or older is not supported." :
-                        "Windows Information Protection protected PST is not supported.");
+                    if(ver==36 || ver==37) result.UnsupportedReason="OST format is not supported.";
+                    else if(ver==14 || ver==15) result.UnsupportedReason="ANSI PST from Outlook 2002 or older is not supported.";
+                    else if(h[0x201]==0x10) result.UnsupportedReason="Windows Information Protection protected PST is not supported.";
+                    else result.UnsupportedReason="unknown encryption method 0x"+h[0x201].ToString("X2",CultureInfo.InvariantCulture);
                     return result;
                 }
-                if(status.Length>0) { result.Damaged=true; result.DamageReason="The PST header could not be validated."; }
+                if(status.Length>0) DamageStructure("the PST header could not be validated");
                 Need(h.Length>=564); crypt=h[0x201]; Need(crypt<=2);
                 result.Encryption=new string[] { "none","permute","cyclic" }[crypt];
-                if(U64(h,0xb8)>(ulong)length) { result.Damaged=true; result.DamageReason="The PST header's declared file length is invalid."; }
+                if(U64(h,0xb8)>(ulong)length) DamageStructure("the PST header's declared file length is invalid");
                 nbtBid=U64(h,0xd8); nbtOffset=U64(h,0xe0); bbtBid=U64(h,0xe8); bbtOffset=U64(h,0xf0);
                 Heap store=new Heap(this,GetNode(0x21),0xbc); Dictionary<ushort,Prop> pc=Pc(store);
                 result.DisplayName=Text(store,pc,0x3001); byte[] entry=Property(store,pc,0x35e0);
@@ -596,7 +623,11 @@ namespace PstCc010 {
                 WalkFolder(ipm,"",0,true);
             } catch(LimitException) { result.Limited=true; }
             catch(OutOfMemoryException) { result.Limited=true; }
-            catch { Damage(null); }
+            catch {
+                try { Damage(null); }
+                catch(LimitException) { result.Limited=true; }
+                catch(OutOfMemoryException) { result.Limited=true; }
+            }
             return result;
         }
         public static Inventory ScanBytes(byte[] b) { using(Reader r=new Reader(new MemoryStream(b,false),false)) return r.Scan(); }
@@ -816,10 +847,35 @@ function ConvertTo-PstCcForm {
     }) -join '&')
 }
 
+function Invoke-PstCcRetryRequest {
+    param($Context, [string]$Method, [string]$Url, [string]$Body, $Headers, [bool]$OAuth, [switch]$Optional)
+    $throttles = 0; $servers = 0
+    while ($true) {
+        try { $r = & $Context.Transport $Method $Url $Body $Headers $OAuth }
+        catch { $r = @{ Status = 0; Headers = @{}; Body = $null } }
+        $status = [int]$r.Status
+        if (($status -ge 200 -and $status -lt 300) -or $Optional) { return $r }
+        if ($status -in @(429, 503) -and $throttles -lt 8) {
+            $throttles++
+            $delay = 10; $seconds = 0
+            $raw = Get-PstCcProperty (Get-PstCcProperty $r 'Headers' @{}) 'Retry-After' ''
+            if ([int]::TryParse([string]$raw, [ref]$seconds)) { $delay = [Math]::Max(0, [Math]::Min(120, $seconds)) }
+            & $Context.Sleep $delay
+            continue
+        }
+        if (($status -eq 0 -or ($status -ge 500 -and $status -le 599 -and $status -ne 503)) -and $servers -lt 3) {
+            & $Context.Sleep ([int][Math]::Pow(2, $servers + 1)); $servers++
+            continue
+        }
+        # OAuth 400 responses (pending, slow_down, declined, expired) go straight to the caller.
+        return $r
+    }
+}
+
 function Request-PstCcOAuth {
     param($Context, [string]$Endpoint, $Fields)
     $url = $Context.Login + '/' + $Context.Tenant + '/oauth2/v2.0/' + $Endpoint
-    return & $Context.Transport 'POST' $url (ConvertTo-PstCcForm $Fields) @{} $true
+    return Invoke-PstCcRetryRequest $Context 'POST' $url (ConvertTo-PstCcForm $Fields) @{} $true
 }
 
 function Set-PstCcTokens {
@@ -879,10 +935,9 @@ function Assert-PstCcGraphUrl {
 function Invoke-PstCcGraphRequest {
     param($Context, [string]$Url, [switch]$Optional)
     Assert-PstCcGraphUrl $Context $Url
-    $throttles = 0; $servers = 0; $refreshed = $false
+    $refreshed = $false
     while ($true) {
-        try { $r = & $Context.Transport 'GET' $Url '' @{ Authorization = ('Bearer ' + $Context.Access) } $false }
-        catch { $r = @{ Status = 0; Headers = @{}; Body = $null } }
+        $r = Invoke-PstCcRetryRequest $Context 'GET' $Url '' @{ Authorization = ('Bearer ' + $Context.Access) } $false -Optional:$Optional
         $status = [int]$r.Status
         if ($status -ge 200 -and $status -lt 300) { return $r.Body }
         if ($Optional) { return $null }
@@ -891,18 +946,6 @@ function Invoke-PstCcGraphRequest {
             $t = Request-PstCcOAuth $Context 'token' @{ client_id = '14d82eec-204b-4c2f-b7e8-296a70dab67e'; grant_type = 'refresh_token'; refresh_token = $Context.Refresh; scope = $Context.Scope }
             if ($t.Status -ne 200) { Stop-PstCc 4 'Microsoft Graph refused the request (HTTP 401)' }
             Set-PstCcTokens $Context $t.Body
-            continue
-        }
-        if ($status -in @(429, 503) -and $throttles -lt 8) {
-            $throttles++
-            $delay = 10; $seconds = 0
-            $raw = Get-PstCcProperty $r.Headers 'Retry-After' ''
-            if ([int]::TryParse([string]$raw, [ref]$seconds)) { $delay = [Math]::Max(0, [Math]::Min(120, $seconds)) }
-            & $Context.Sleep $delay
-            continue
-        }
-        if (($status -eq 0 -or ($status -ge 500 -and $status -le 599 -and $status -ne 503)) -and $servers -lt 3) {
-            & $Context.Sleep ([int][Math]::Pow(2, $servers + 1)); $servers++
             continue
         }
         if ($status -ge 100 -and $status -le 599) { Stop-PstCc 4 ('Microsoft Graph refused the request (HTTP ' + $status + ')') }
@@ -1046,9 +1089,14 @@ function Get-PstCcFindings {
     if ($Inventory.Limited) { New-PstCcFinding 'PST_LIMIT' 'error' 'A work or memory limit stopped the scan; counts are incomplete.' }
     if ($Inventory.Damaged) {
         $damage = $Inventory.DamageReason
-        if ($Inventory.Unreadable -gt 0) { $damage = (Format-PstCcNumber $Inventory.Unreadable) + ' unreadable items; file structures may be damaged.' }
-        if (-not $damage) { $damage = 'The PST file structures could not be read.' }
-        New-PstCcFinding 'PST_DAMAGED' 'error' ($damage + ' Run scanpst (Inbox Repair Tool) on a copy.')
+        if ($Inventory.Unreadable -gt 0) {
+            $noun = ' unreadable items'
+            if ($Inventory.Unreadable -eq 1) { $noun = ' unreadable item' }
+            $items = (Format-PstCcNumber $Inventory.Unreadable) + $noun
+            if ($damage) { $damage = $items + '; ' + $damage } else { $damage = $items }
+        }
+        if (-not $damage) { $damage = 'the PST file structures could not be read' }
+        New-PstCcFinding 'PST_DAMAGED' 'error' ($damage + '. Run scanpst (Inbox Repair Tool) on a copy.')
     }
     if ($null -ne $Comparison -and $Comparison.Missing -gt 0) {
         $dates = @($Comparison.MissingList | Where-Object { $null -ne $_.Time } | Sort-Object Time)
@@ -1180,7 +1228,7 @@ function Format-PstCcReport {
 }
 
 function Invoke-PstCcMain {
-    param([object[]]$Arguments)
+    param([object[]]$Arguments, [ref]$ExitCode)
     $script:PstCcFailureCode = 0; $script:PstCcFailureMessage = ''
     $context = $null
     try {
@@ -1189,9 +1237,6 @@ function Invoke-PstCcMain {
         $inventory = [PstCc010.Reader]::ScanFile($options.Pst)
         $state = $null; $comparison = $null; $mailbox = $null
         if ($options.Mailbox -and -not $inventory.Error) {
-            # Keep TLS 1.2 and any already enabled TLS 1.3; remove older protocols.
-            $modernTls = ([int][Net.ServicePointManager]::SecurityProtocol -band (3072 -bor 12288)) -bor 3072
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]$modernTls
             $context = New-PstCcGraphContext $options
             $state = Read-PstCcMailbox $context
             $comparison = [PstCc010.Matching]::Compare($inventory.Mail, $state.Mail, $inventory.LastWriteUtc)
@@ -1202,9 +1247,9 @@ function Invoke-PstCcMain {
         $verdict = Get-PstCcVerdict $findings
         $report = [ordered]@{ tool = 'PstCoverageCheck'; version = '0.1.0'; verdict = $verdict.Verdict
             pst = (ConvertTo-PstCcInventory $inventory $options.Pst); mailbox = $mailbox; findings = $findings }
-        if ($options.Json) { [Console]::Out.WriteLine((ConvertTo-Json -InputObject $report -Depth 32)) }
-        else { foreach ($line in @(Format-PstCcReport $report)) { [Console]::Out.WriteLine([string]$line) } }
-        return [int]$verdict.Exit
+        if ($options.Json) { Write-Output (ConvertTo-Json -InputObject $report -Depth 32) }
+        else { foreach ($line in @(Format-PstCcReport $report)) { Write-Output ([string]$line) } }
+        $ExitCode.Value = [int]$verdict.Exit
     } catch {
         $code = $script:PstCcFailureCode; $message = $script:PstCcFailureMessage
         if ($code -eq 0) {
@@ -1212,13 +1257,31 @@ function Invoke-PstCcMain {
             else { $code = 3; $message = 'cannot read the file or initialize the reader' }
         }
         [Console]::Error.WriteLine('Error: ' + $message)
-        return $code
+        $ExitCode.Value = $code
     } finally {
         if ($null -ne $context) { $context.Access = ''; $context.Refresh = '' }
     }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $exitCode = Invoke-PstCcMain @($args)
+    $exitCode = 3
+    $savedEncoding = $null; $savedProtocol = $null
+    try {
+        # ISE and some hosts cannot set console encoding. Dot-sourcing never changes process settings.
+        try {
+            $savedEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        } catch { }
+        try {
+            $savedProtocol = [Net.ServicePointManager]::SecurityProtocol
+            # Keep TLS 1.2 and any already enabled TLS 1.3; remove older protocols.
+            $modernTls = ([int]$savedProtocol -band (3072 -bor 12288)) -bor 3072
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]$modernTls
+        } catch { }
+        Invoke-PstCcMain @($args) ([ref]$exitCode)
+    } finally {
+        if ($null -ne $savedProtocol) { try { [Net.ServicePointManager]::SecurityProtocol = $savedProtocol } catch { } }
+        if ($null -ne $savedEncoding) { try { [Console]::OutputEncoding = $savedEncoding } catch { } }
+    }
     exit $exitCode
 }

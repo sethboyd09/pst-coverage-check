@@ -309,6 +309,25 @@ def main():
     write_case("damaged_message", p, expect=pst_expect(p, damaged=[victim], verdict="action",
                findings=["PST_DAMAGED", "PST_SUMMARY"], finding_text={"PST_DAMAGED": ["1", "scanpst"]}), exit=2)
 
+    # a folder's contents table is a structure, not an item: name it, never "N unreadable items"
+    p = base_pst(1)
+    receipts = p.ipm.children[1].children[0]        # Inbox / Receipts (12 messages)
+
+    def flip_contents(buf, pst, f=receipts):
+        bid = pst.node_bids[g.nid(f.nid >> 5, g.NT_CONTENTS)]
+        ib, cb = pst.bbt[bid]
+        buf[ib + cb // 2] ^= 0xFF
+    p.hooks.append(flip_contents)
+    write_case("damaged_contents_table", p, expect={"verdict": "action", "findings_include": ["PST_DAMAGED"],
+               "finding_text": {"PST_DAMAGED": ["Receipts", "could not be read", "scanpst"]},
+               "finding_text_absent": {"PST_DAMAGED": ["unreadable"]}}, exit=2)
+
+    # a malformed display-only property (odd-length UTF-16) is treated as absent, never as damage
+    p = base_pst(1)
+    p.ipm.children[1].add(g.Message("Odd sender", T(2024, 5, 5), msg_id="<odd@x>",
+                                    extra_props=[(0x0C1A, g.PT_STR, b"abc")]))
+    write_case("malformed_sender", p, expect=pst_expect(p, verdict="ok"), exit=0)
+
     p = base_pst(1)
     p.hooks.append(lambda buf, pst: buf.__setitem__(0x40, buf[0x40] ^ 0x55))
     write_case("header_crc_bad", p, expect={"verdict": "action", "findings_include": ["PST_DAMAGED"]}, exit=2)
@@ -466,7 +485,8 @@ def main():
                stderr_contains="unexpected link", stdout_empty=True)
     write_case("no_access", p, expect={"verdict": "action", "findings": ["PST_NO_ACCESS"],
                                        "finding_text": {"PST_NO_ACCESS": ["permission"]}}, exit=2, deny_read=True)
-    for name, ver, crypt, word in (("ost_4k", 36, 1, "OST"), ("wip_protected", 23, 0x10, "Windows Information Protection")):
+    for name, ver, crypt, word in (("ost_4k", 36, 1, "OST"), ("wip_protected", 23, 0x10, "Windows Information Protection"),
+                                   ("unknown_crypt", 23, 0x05, "0x05")):
         raw = bytearray(good)
         struct.pack_into("<H", raw, 10, ver)
         raw[0x201] = crypt

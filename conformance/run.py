@@ -301,6 +301,11 @@ def check_json(j, e, d):
         for w in words:
             if not any(w.lower() in m.lower() for m in msgs):
                 fails.append(f"{c} message lacks {w!r}: {msgs}")
+    for c, words in e.get("finding_text_absent", {}).items():
+        msgs = [f.get("message", "") for f in j.get("findings", []) if f.get("code") == c]
+        for w in words:
+            if any(w.lower() in m.lower() for m in msgs):
+                fails.append(f"{c} message should not say {w!r}: {msgs}")
     for f in j.get("findings", []):
         if re.search(r"\b0 unreadable", f.get("message", "")):
             fails.append(f"{f.get('code')} message says '0 unreadable': {f['message']!r}")

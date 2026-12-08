@@ -499,11 +499,14 @@ class Folder:
 class Pst:
     def __init__(self, display_name="Test PST", crypt=1, nbt_fanout=None, bbt_fanout=None,
                  sl_fanout=None, bth_fanout=None, heap_budget=BLOCK_DATA, matrix_in_subnode=None,
-                 x_fanout=None):
+                 x_fanout=None, nid_high_junk=False):
         self.display_name, self.crypt = display_name, crypt
         self.nbt_fanout, self.bbt_fanout, self.sl_fanout = nbt_fanout, bbt_fanout, sl_fanout
         self.bth_fanout, self.heap_budget, self.matrix_in_subnode = bth_fanout, heap_budget, matrix_in_subnode
         self.x_fanout = x_fanout
+        # Outlook leaves junk in the high 32 bits of SLENTRY/SIENTRY nid (only the low 32 bits are the NID).
+        # Descending junk also breaks any reader that sorts or compares on all 64 bits.
+        self.nid_high_junk = nid_high_junk
         self.ipm = Folder("Top of Personal Folders")
         self.deleted = self.ipm.folder("Deleted Items")
         self.uid = bytes(range(0x10, 0x20))
@@ -717,6 +720,8 @@ class Pst:
                 sn = subnodes[snid]
                 ents.append((snid, write_tree(sn.chunks), write_subtree(sn.subnodes)))
             per = self.sl_fanout or (BLOCK_DATA - 8) // 24
+            if self.nid_high_junk:
+                ents = [((0xFFFF - i) << 32 | e[0], e[1], e[2]) for i, e in enumerate(ents)]
             sls = []
             for i in range(0, len(ents), per):
                 grp = ents[i:i + per]
@@ -725,6 +730,8 @@ class Pst:
             if len(sls) == 1:
                 return sls[0][1]
             assert len(sls) <= (BLOCK_DATA - 8) // 16
+            if self.nid_high_junk:
+                sls = [((0x7FFF - i) << 32 | (k & 0xFFFFFFFF), b) for i, (k, b) in enumerate(sls)]
             return write_block(struct.pack("<BBHI", 2, 1, len(sls), 0) +
                                b"".join(struct.pack("<QQ", *e) for e in sls), True)
 

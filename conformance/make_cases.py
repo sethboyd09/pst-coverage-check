@@ -276,19 +276,22 @@ def main():
                text_last_line="Verdict: ok", text_not_contains=["\x01", "Saved search"])
 
     # ---- deep structures
-    p = g.Pst("Deep", crypt=1, nbt_fanout=2, bbt_fanout=3, sl_fanout=2, bth_fanout=3,
-              heap_budget=400, matrix_in_subnode=True, x_fanout=2)
-    big = p.ipm.folder("Big")
-    for i in range(300):
-        big.add(g.Message(f"Bulk {i}", T(2010 + i % 15, 1 + i % 12, 1 + i % 28, i % 24), msg_id=f"<bulk{i}@x>",
-                          sender_name="S" * (i % 7)))
-    big.add(g.Message("L" * 2500, T(2015, 5, 5), msg_id="<long@x>",
-                      extra_props=[(0x1000, g.PT_STR, "body " * 2000)]))   # subject + body in subnodes
-    nest = big
-    for depth in range(12):
-        nest = nest.folder(f"Level {depth}")
-    nest.add(g.Message("Deep down", T(2018, 1, 1), msg_id="<deep@x>"))
-    write_case("deep_structures", p, expect=pst_expect(p, verdict="ok"), exit=0, max_seconds=120)
+    # deep_subnode_nid_junk: same file with Outlook-style junk in the high 32 bits of subnode entry NIDs
+    for case_name, junk in (("deep_structures", False), ("deep_subnode_nid_junk", True)):
+        p = g.Pst("Deep", crypt=1, nbt_fanout=2, bbt_fanout=3, sl_fanout=2, bth_fanout=3,
+                  heap_budget=400, matrix_in_subnode=True, x_fanout=2,
+                  nid_high_junk=junk)
+        big = p.ipm.folder("Big")
+        for i in range(300):
+            big.add(g.Message(f"Bulk {i}", T(2010 + i % 15, 1 + i % 12, 1 + i % 28, i % 24), msg_id=f"<bulk{i}@x>",
+                              sender_name="S" * (i % 7)))
+        big.add(g.Message("L" * 2500, T(2015, 5, 5), msg_id="<long@x>",
+                          extra_props=[(0x1000, g.PT_STR, "body " * 2000)]))   # subject + body in subnodes
+        nest = big
+        for depth in range(12):
+            nest = nest.folder(f"Level {depth}")
+        nest.add(g.Message("Deep down", T(2018, 1, 1), msg_id="<deep@x>"))
+        write_case(case_name, p, expect=pst_expect(p, verdict="ok"), exit=0, max_seconds=120)
 
     # ---- large
     p = g.Pst("Large", crypt=1)

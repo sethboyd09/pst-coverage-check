@@ -119,10 +119,10 @@ def parse_graph_time(s):
 def reference_compare(pst, damaged, graph_folders):
     pst_items = []
     for m in all_msgs(pst):
-        if m in damaged or not is_mail(m.cls):
+        if m in damaged:
             continue
         pst_items.append({"id": norm_id(m.msg_id), "key": fkey(m.subject, m.delivered or m.submitted), "used": False,
-                          "t": m.delivered or m.submitted})
+                          "t": m.delivered or m.submitted, "mail": is_mail(m.cls)})
     box = []
 
     def walk(fs, path):
@@ -160,8 +160,10 @@ def reference_compare(pst, damaged, graph_folders):
         if cands:
             cands[0]["used"] = True
             b["match"] = cands[0]
-    pst_times = [it["t"] for it in pst_items if it["t"]]
-    newest = max(pst_times) if pst_times else None
+    limit = dt.datetime.now(UTC) + dt.timedelta(days=1)          # file last-write time + 1 day
+    pst_times = [it["t"] for it in pst_items if it["t"] and it["mail"]]
+    est = [t for t in pst_times if t <= limit]
+    newest = max(est) if est else None
     oldest = min(pst_times) if pst_times else None
     res = {"messages": len(box), "in_pst": 0, "missing": 0, "after_export": 0, "folders": {}, "missing_list": []}
     for b in box:
@@ -177,7 +179,7 @@ def reference_compare(pst, damaged, graph_folders):
             y = local_year(b["t"])
             fe["by_year_missing"][y] = fe["by_year_missing"].get(y, 0) + 1
             res["missing_list"].append(b)
-    res["only_in_pst"] = sum(1 for it in pst_items if not it["used"])
+    res["only_in_pst"] = sum(1 for it in pst_items if not it["used"] and it["mail"])
     res["cached_likely"] = bool(res["missing_list"]) and oldest is not None and all(
         b["t"] is not None and b["t"] < oldest for b in res["missing_list"])
     res["missing_list"].sort(key=lambda b: b["t"] or dt.datetime.min.replace(tzinfo=UTC), reverse=True)
@@ -234,6 +236,12 @@ def base_pst(crypt=1, **kw):
         g.Message("Undeliverable", T(2024, 2, 1), cls="REPORT.IPM.Note.NDR"),
         g.Message("No date at all", None, msg_id="<a5@example.com>"),
         g.Message("Emoji \U0001F600 and مرحبا", T(2025, 7, 4), msg_id="<a6@example.com>"),
+        g.Message("RE: hello", T(2023, 3, 3), prefix_len=4),                       # Outlook subject prefix marker
+        g.Message("Café menu", T(2022, 2, 2), msg_id="<c1@example.com>", str8=True),  # PT_STRING8 props
+        g.Message("Big size", T(2021, 1, 1), msg_id="<z1@example.com>", size_i8=True),    # 0x0E08 as PT_I8
+        g.Message("Never dated", None, delivered_raw=0x7FFFFFFFFFFFFFFF, msg_id="<n1@example.com>"),
+        g.Message("From the future", T(2090, 1, 1)),                                # junk far-future date
+        g.Message("Sharing invite", T(2024, 4, 4), msg_id="<sh1@example.com>", cls="IPM.Sharing"),
     )
     rec.add(*[g.Message(f"Receipt {i}", T(2022 + i % 3, 1 + i % 12, 3), msg_id=f"<r{i}@shop.example>") for i in range(12)])
     sent.add(g.Message("Re: Welcome", None, submitted=T(2019, 3, 3, 8), msg_id="<s1@example.com>"),
@@ -383,6 +391,10 @@ def main():
             gmsg("Older mail 2", T(2018, 9, 9), "<old2@example.com>"),
             gmsg("=HYPERLINK(\"x\")", T(2016, 1, 1), "<old3@example.com>", sender=("-Eve", "eve@example.com")),
             gmsg("Brand new", T(2026, 1, 1), "<new1@example.com>"),          # after export
+            gmsg("RE: hello", T(2023, 3, 3), None),                          # matches the prefix-marker subject
+            gmsg("Café menu", T(2022, 2, 2), "<c1@example.com>"),
+            gmsg("Big size", T(2021, 1, 1), "<z1@example.com>"),
+            gmsg("Sharing invite", T(2024, 4, 4), "<sh1@example.com>"),     # non-mail class in the PST, still matched
         ], "children": [
             {"id": "f-rec", "displayName": "Receipts \U0001F9FE", "messages":
                 [gmsg(f"Receipt {i}", T(2022 + i % 3, 1 + i % 12, 3), f"<r{i}@shop.example>") for i in range(12)],
@@ -401,7 +413,8 @@ def main():
     ]
     ref = reference_compare(p, (), gf)
     write_case("mailbox_compare", p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-Json", "-MissingCsv", "{dir}/missing.csv"],
-               exit=1, graph={"account": "tester@example.com", "folders": gf, "page_size": 3, "throttle_once": True},
+               exit=1, graph={"account": "tester@example.com", "folders": gf, "page_size": 3, "throttle_once": True,
+                              "odd_links": True, "hide_child_count": ["f-inbox"]},
                expect={"verdict": "missing", "mailbox": mailbox_expect(ref, gf, "tester@example.com"),
                        "findings": ["MISSING_MAIL", "CACHED_EXPORT_LIKELY", "PST_SUMMARY", "AFTER_EXPORT", "ONLY_IN_PST"],
                        "finding_text": {"MISSING_MAIL": [str(ref["missing"])], "CACHED_EXPORT_LIKELY": ["cached"]}},
@@ -442,6 +455,23 @@ def main():
         write_case(name, p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-Json"], exit=4, usage=False,
                    graph={"account": "tester@example.com", "folders": gf2, "fail": fail},
                    stderr_contains=msg, stdout_empty=True, max_seconds=60)
+
+    write_case("mailbox_me_fails", p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-Json"], exit=0,
+               graph={"account": "tester@example.com", "folders": gf2, "me_status": 403},
+               expect={"verdict": "ok", "has_mailbox": True, "account_null": True, "findings_include": ["COMPLETE"]})
+    write_case("graph_foreign_nextlink", p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-Json"], exit=4,
+               graph={"account": "tester@example.com", "folders": gf2, "page_size": 2, "foreign_next": True},
+               stderr_contains="unexpected link", stdout_empty=True)
+    write_case("no_access", p, expect={"verdict": "action", "findings": ["PST_NO_ACCESS"],
+                                       "finding_text": {"PST_NO_ACCESS": ["permission"]}}, exit=2, deny_read=True)
+    for name, ver, crypt, word in (("ost_4k", 36, 1, "OST"), ("wip_protected", 23, 0x10, "Windows Information Protection")):
+        raw = bytearray(good)
+        struct.pack_into("<H", raw, 10, ver)
+        raw[0x201] = crypt
+        struct.pack_into("<I", raw, 4, g.crc(bytes(raw[8:8 + 471])))
+        struct.pack_into("<I", raw, 0x20C, g.crc(bytes(raw[8:8 + 516])))
+        write_case(name, raw=bytes(raw), expect={"verdict": "action", "findings": ["PST_UNSUPPORTED"],
+                                                "finding_text": {"PST_UNSUPPORTED": [word]}}, exit=2)
 
     write_case("csv_exists", p, args=["-Pst", "{dir}/input.pst", "-Mailbox", "-MissingCsv", "{dir}/input.pst"],
                exit=3, usage=True, graph={"account": "tester@example.com", "folders": gf2})

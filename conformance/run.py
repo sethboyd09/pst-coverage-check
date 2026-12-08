@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SCRIPT = os.path.join(ROOT, "PstCoverageCheck.ps1")
 CASES = os.path.join(HERE, "cases")
-SELECT = {"internetMessageId", "receivedDateTime", "sentDateTime", "subject", "from", "isDraft"}
+SELECT = {"internetMessageId", "receivedDateTime", "sentDateTime", "subject", "from", "isDraft", "parentFolderId"}
 
 
 # ------------------------------------------------------------------ mock Microsoft Graph
@@ -37,17 +37,32 @@ class Mock:
 
     def folder_json(self, f):
         off = self.sc.get("total_off_by", {}).get(f["id"], 0)
-        return {"id": f["id"], "displayName": f["displayName"], "childFolderCount": len(f.get("children", [])),
+        kids = 0 if f["id"] in self.sc.get("hide_child_count", []) else len(f.get("children", []))
+        return {"id": f["id"], "displayName": f["displayName"], "childFolderCount": kids,
                 "totalItemCount": len(f.get("messages", [])) + off, "unreadItemCount": 0, "isHidden": False}
 
-    def page(self, items, q, base):
+    def page(self, items, q, base, kind=None, fid=None):
         size = self.sc.get("page_size", 10)
-        skip = int(q.get("$skip", ["0"])[0])
+        skip = int(q.get("$skip", q.get("$skiptoken", ["0"]))[0])
         out = {"value": items[skip:skip + size]}
         if skip + size < len(items):
-            nq = dict((k, v[0]) for k, v in q.items())
-            nq["$skip"] = str(skip + size)
-            out["@odata.nextLink"] = base + "?" + urllib.parse.urlencode(nq)
+            nq = dict((k, v[0]) for k, v in q.items() if k not in ("$skip", "$skiptoken"))
+            host = base.split("/v1.0/")[0]
+            if self.sc.get("foreign_next"):
+                port = int(host.rsplit(":", 1)[1])
+                host = f"http://127.0.0.1:{port + 1}"
+            if self.sc.get("odd_links") and kind == "messages":
+                # Graph-style: lower-case segment, key in parentheses, $skiptoken, extra $select field
+                nq["$skiptoken"] = str(skip + size)
+                if "$select" in nq:
+                    nq["$select"] += ",parentFolderId"
+                out["@odata.nextLink"] = f"{host}/v1.0/me/mailfolders('{fid}')/messages?" + urllib.parse.urlencode(nq)
+            elif self.sc.get("odd_links") and kind == "folders":
+                nq["$skiptoken"] = str(skip + size)
+                out["@odata.nextLink"] = f"{host}/v1.0/users('u-1')/mailFolders?" + urllib.parse.urlencode(nq)
+            else:
+                nq["$skip"] = str(skip + size)
+                out["@odata.nextLink"] = host + "/v1.0/" + base.split("/v1.0/", 1)[1] + "?" + urllib.parse.urlencode(nq)
         return out
 
     def handle(self, h):
@@ -67,24 +82,37 @@ class Mock:
         u = urllib.parse.urlsplit(h.path)
         q = urllib.parse.parse_qs(u.query)
         base = f"http://127.0.0.1:{h.server.server_address[1]}{u.path}"
-        parts = u.path.strip("/").split("/")
-        if parts[:1] != ["v1.0"]:
+        raw_parts = urllib.parse.unquote(u.path).strip("/").split("/")
+        if raw_parts[:1] != ["v1.0"]:
             self.errors.append(f"path without /v1.0: {h.path}")
             return 404, {}
-        parts = parts[1:]
+        parts = []
+        for seg in raw_parts[1:]:          # accept Graph forms: users('x') == me, mailfolders('id') == mailFolders/id
+            if "('" in seg and seg.endswith("')"):
+                name, key = seg[:-2].split("('", 1)
+                if name.lower() == "users":
+                    parts.append("me")
+                else:
+                    parts += [name, key]
+            else:
+                parts.append(seg)
+        parts = [("mailFolders" if s.lower() == "mailfolders" else "childFolders" if s.lower() == "childfolders" else s)
+                 for s in parts]
         if parts == ["me"]:
+            if self.sc.get("me_status"):
+                return self.sc["me_status"], {"error": {"code": "Authorization_RequestDenied"}}
             return 200, {"userPrincipalName": self.sc["account"], "mail": self.sc["account"], "displayName": "Tester"}
         if parts == ["me", "mailFolders"]:
             if q.get("includeHiddenFolders", [""])[0].lower() != "true":
                 self.errors.append("mailFolders listed without includeHiddenFolders=true")
-            return 200, self.page([self.folder_json(f) for f in self.sc["folders"]], q, base)
+            return 200, self.page([self.folder_json(f) for f in self.sc["folders"]], q, base, "folders")
         if len(parts) == 4 and parts[:2] == ["me", "mailFolders"] and parts[3] == "childFolders":
             f = self.by_id.get(parts[2])
             if f is None:
                 return 404, {}
             if q.get("includeHiddenFolders", [""])[0].lower() != "true":
                 self.errors.append("childFolders listed without includeHiddenFolders=true")
-            return 200, self.page([self.folder_json(c) for c in f.get("children", [])], q, base)
+            return 200, self.page([self.folder_json(c) for c in f.get("children", [])], q, base, "folders")
         if len(parts) == 4 and parts[:2] == ["me", "mailFolders"] and parts[3] == "messages":
             f = self.by_id.get(parts[2])
             if f is None:
@@ -95,7 +123,7 @@ class Mock:
             if "$filter" in q or "$search" in q:
                 self.errors.append("unexpected $filter/$search")
             msgs = [dict(m, id=f"{f['id']}-{i}") for i, m in enumerate(f.get("messages", []))]
-            return 200, self.page(msgs, q, base)
+            return 200, self.page(msgs, q, base, "messages", f["id"])
         self.errors.append(f"unexpected path {h.path}")
         return 404, {}
 
@@ -182,6 +210,11 @@ def run_case(shell, name):
         with open(os.path.join(d, "input.pst"), "rb") as fh:
             pst_before = (os.path.getmtime(os.path.join(d, "input.pst")), hash(fh.read()))
     lock = lock_file(os.path.join(d, "input.pst")) if case.get("lock") else None
+    denied = False
+    if case.get("deny_read"):
+        subprocess.run(["icacls", os.path.join(d, "input.pst"), "/deny", f"{os.environ['USERNAME']}:(R)"],
+                       capture_output=True, check=True)
+        denied = True
     t0 = time.time()
     cmd = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", SCRIPT] + args
     try:
@@ -192,6 +225,9 @@ def run_case(shell, name):
     finally:
         if lock:
             lock[0].CloseHandle(lock[1])
+        if denied:
+            subprocess.run(["icacls", os.path.join(d, "input.pst"), "/remove:d", os.environ["USERNAME"]],
+                           capture_output=True)
         if srv:
             srv.shutdown()
     took = time.time() - t0
@@ -313,7 +349,10 @@ def check_json(j, e, d):
     elif not e.get("has_mailbox") and j.get("mailbox") is not None:
         fails.append("mailbox should be null without -Mailbox")
     text = json.dumps(j)
-    if any(x in text for x in ("a1@ex", "old1@", "old2@", "old3@", "gap@", "dup@", "new1@", "s1@ex", "h1@ex", "@shop.example", "@big.example")):
+    if e.get("account_null") and (j.get("mailbox") or {}).get("account", "x") is not None:
+        fails.append("mailbox.account should be null when /me fails")
+    if any(x in text for x in ("a1@ex", "old1@", "old2@", "old3@", "gap@", "dup@", "new1@", "s1@ex", "h1@ex", "c1@ex",
+                               "z1@ex", "n1@ex", "sh1@ex", "@shop.example", "@big.example")):
         fails.append("JSON contains message ids")
     return fails
 

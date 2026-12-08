@@ -38,8 +38,8 @@ PstCoverageCheck.ps1 -Pst FILE [-Json] [-Mailbox [-Tenant TEXT] [-MissingCsv FIL
 
 Follow [MS-PST]. Requirements:
 
-- **Open read-only** with `FileShare.ReadWrite`. If the file is locked (Outlook has it open), exit 2 with the finding `PST_LOCKED`: "Outlook has this file open. Close Outlook, or remove the file from Outlook's folder list, and run again."
-- **Header:** magic `!BDN`, `wMagicClient` `SM`. `wVer` 23 is Unicode PST (what every supported Outlook writes); 14 or 15 is ANSI → `PST_UNSUPPORTED` ("ANSI PST from Outlook 2002 or older is not supported"). Anything else, or a bad magic, → `NOT_A_PST`. Check the header CRC (`dwCRCPartial`); a mismatch is `PST_DAMAGED`.
+- **Open read-only** with `FileShare.ReadWrite`. A sharing violation (Outlook has it open) → `PST_LOCKED`: "Outlook has this file open. Close Outlook, or remove the file from Outlook's folder list, and run again." Access denied → `PST_NO_ACCESS` ("You don't have permission to read this file"). Both exit 2.
+- **Header:** magic `!BDN`, `wMagicClient` `SM`. Check `wVer` before the CRCs. `wVer` 23 is Unicode PST (what every supported Outlook writes). 14 or 15 is ANSI → `PST_UNSUPPORTED` ("ANSI PST from Outlook 2002 or older is not supported"). 36 (4K pages, OST format) and 37, or `bCryptMethod` 0x10 (Windows Information Protection) → `PST_UNSUPPORTED` naming the reason. Anything else, or a bad magic, → `NOT_A_PST`. Check the header CRC (`dwCRCPartial`); a mismatch is `PST_DAMAGED`.
 - **Encryption:** `bCryptMethod` 0 (none), 1 (permute) and 2 (cyclic) are all supported.
 - **NDB:** NBT and BBT B-trees of any depth; data blocks, XBLOCK and XXBLOCK; subnode trees (SLBLOCK, SIBLOCK). Verify each block's trailer CRC (computed over the stored, still-encoded bytes) and `bid`. Encoding applies only to data blocks (BID internal bit 0x2 clear); XBLOCK, XXBLOCK, SLBLOCK and SIBLOCK are never encoded. The cyclic key is the low 32 bits of the block's BID.
 - **LTP:** heap-on-node over several blocks, BTH of any depth, property context, table context, including a row matrix stored in a subnode. Values stored by HNID (in the heap or in a subnode).
@@ -49,17 +49,18 @@ Follow [MS-PST]. Requirements:
 | property | tag | use |
 |---|---|---|
 | message class | 0x001A | a class that starts (case-insensitive) with `IPM.Note`, `IPM.Schedule.Meeting`, `IPM.Post` or `REPORT.` is mail; everything else (calendar, contacts, tasks, notes) is counted by class only. A missing class counts as `IPM.Note` |
-| subject | 0x0037 | reports and CSV |
+| subject | 0x0037 | reports, CSV and the fallback key. Outlook may store a prefix marker: if the value starts with U+0001, drop its first two characters (U+0001 and the prefix-length character) |
 | delivery time | 0x0E06 | year columns; matching fallback |
 | submit time | 0x0039 | when delivery time is missing (sent items, drafts) |
 | internet message id | 0x1035 | matching |
 | sender name / email | 0x0C1A / 0x0C1F (or 0x5D01) | reports and CSV |
-| size | 0x0E08 | totals |
 
-  A message whose PC cannot be read (bad CRC, missing block) is counted as unreadable in its folder, with `PST_DAMAGED`. The scan carries on.
+  Text properties may be stored as PT_UNICODE (0x001F) or PT_STRING8 (0x001E, decode as Windows-1252, falling back to ISO-8859-1 where code page 1252 is unavailable). A property that is absent or has an unexpected type is treated as absent; it never makes the message unreadable. Other properties are not read.
+  A message whose PC cannot be read (bad CRC, missing block, missing NBT node) is counted as unreadable in its folder, with `PST_DAMAGED`. The scan carries on.
+- **Times:** a FILETIME of 0, or one that is out of .NET `DateTime` range or later than year 9000, means "no date".
 - **Years** use the item's date in **local time**. An item with no date counts under `unknown`.
 - **Streaming:** never load the whole file. Cope with 50 GB files and 500,000 messages. Target: 100,000 messages in under 3 minutes on PowerShell 5.1 on an ordinary laptop SSD. Print progress to stderr at most once a second, and only when stderr is a console.
-- **Untrusted input:** a crafted or damaged PST must not hang, crash, or allocate unbounded memory. Detect cycles in B-trees and folder trees. Bound every count and size by the file size. Bound recursion depth at 64.
+- **Untrusted input:** a crafted or damaged PST must not hang, crash, or allocate unbounded memory. Detect cycles in B-trees and folder trees. Bound every count and size by the file size. Bound recursion depth at 64. Bound total work by bytes decoded: at most 16 × file size + 256 MB (blocks shared through `cRef` > 1 count each time they are read). If a work or memory limit is hit, stop reading and report `PST_LIMIT` (not `PST_DAMAGED`), keeping the counts read so far.
 
 ## Mailbox comparison (`-Mailbox`)
 
@@ -68,16 +69,19 @@ Follow [MS-PST]. Requirements:
 OAuth 2.0 device code flow, with no app registration needed:
 - client id `14d82eec-204b-4c2f-b7e8-296a70dab67e` (Microsoft Graph Command Line Tools, a public client that works for work, school and personal accounts);
 - endpoint `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/devicecode`, then poll `/token`;
-- scopes `https://graph.microsoft.com/Mail.ReadBasic offline_access` (read-only: no message bodies or attachments).
+- scopes `https://graph.microsoft.com/Mail.ReadBasic https://graph.microsoft.com/User.Read offline_access` (read-only: no message bodies or attachments; User.Read only for the account name).
 - Write the service's `message` (code and URL) to stderr. Poll at `interval`, add 5 seconds on `slow_down`, and keep waiting on `authorization_pending`. Stop on `authorization_declined`, `expired_token`, or after 15 minutes, with exit 4.
-- Keep tokens in memory only. Never print, log, or write them. On a 401 during listing, refresh once with the refresh token, then fail with exit 4.
+- Keep tokens in memory only. Never print, log, or write them. On a 401 during listing, refresh once (sending the same `scope`), then fail with exit 4.
+- Use the system proxy with default credentials, and TLS 1.2 or newer.
 
 ### Listing
 
-- `GET /v1.0/me` → `userPrincipalName` or `mail` for the report.
-- Folders: `GET /v1.0/me/mailFolders?includeHiddenFolders=true&$top=100`, then each folder's `childFolders` recursively. Follow `@odata.nextLink`. Path = display names joined by `/`.
-- Messages per folder: `GET /v1.0/me/mailFolders/{id}/messages?$select=internetMessageId,receivedDateTime,sentDateTime,subject,from,isDraft&$top=500`, following `@odata.nextLink`.
-- Throttling: on 429 or 503, wait `Retry-After` seconds (default 10, max 120), up to 8 times per request; then exit 4. Other 5xx: retry 3 times with 2, 4 and 8 second waits.
+- `GET /v1.0/me` → `userPrincipalName`, else `mail`, for the report. If this request fails (any status), carry on with `account` null; it is not an error.
+- Folders: `GET /v1.0/me/mailFolders?includeHiddenFolders=true&$top=100`, then `childFolders?includeHiddenFolders=true&$top=100` for **every** folder, whatever its `childFolderCount` says (hidden children are not always counted). Path = display names joined by `/`.
+- Messages per folder: `GET /v1.0/me/mailFolders/{id}/messages?$select=internetMessageId,receivedDateTime,sentDateTime,subject,from&$top=500`.
+- **Paging:** follow `@odata.nextLink` exactly as given. Accept it when its scheme is `https` and its host is `graph.microsoft.com` (with the test hook: the same scheme, host and port as `PSTCC_GRAPH_BASE`), with no user info and no fragment. Judge only the scheme, host and port, never the path or query: Graph uses forms such as `/me/mailfolders('AAMk...')/messages?$skiptoken=...` and `/users('id')/...`. Refuse any other link with exit 4 (`Microsoft Graph returned an unexpected link`), never requesting it.
+- **Memory:** process each page as it arrives and keep only what matching needs per message (normalised id, fallback key, time, folder index, and for missing-sample/CSV use: subject and sender). Never hold a whole folder's raw JSON. Parse JSON so that string values stay exactly as sent (PowerShell 7's `ConvertFrom-Json` turns date-like strings into `DateTime`; avoid that).
+- Throttling: on 429 or 503, wait `Retry-After` seconds (default 10, max 120), up to 8 times per request; then exit 4. Other 5xx, and connection failures or timeouts (100 s per request): retry 3 times with 2, 4 and 8 second waits.
 - Record `snapshot_utc` (when listing started). A folder whose message count changed from its `totalItemCount` while being listed gets `MAILBOX_CHANGED`.
 - Test hook: if env `PSTCC_GRAPH_BASE` is set and its host is `127.0.0.1`, use it in place of both service hosts, and use env `PSTCC_TEST_TOKEN` as the access token (skip sign-in). Any other host in `PSTCC_GRAPH_BASE` is a usage error (exit 3). The hook exists for the conformance suite only.
 
@@ -92,18 +96,20 @@ OAuth 2.0 device code flow, with no app registration needed:
 4. Matching is mailbox-wide, not per folder: a message moved to another folder is not missing.
 5. Each mailbox message ends in exactly one bucket:
    - `in_pst`: matched;
-   - `after_export`: not matched, and its time is later than the newest mail item's time in the PST (an empty PST has none, so nothing is `after_export`). These arrived after the export, so they are not counted as missing;
+   - `after_export`: not matched, and its time is later than the **export estimate**: the newest PST mail time that is not later than the PST file's last-write time plus 1 day (this ignores junk far-future dates). If there is no such time, nothing is `after_export`. These arrived after the export, so they are not counted as missing;
    - `missing`: everything else.
 6. PST mail items not matched to any mailbox message are `only_in_pst` (deleted from the mailbox since, or from another account). This is information, not a problem.
-7. Only mail is compared. Graph lists only mail folders, and only PST mail items (by class, above) enter matching.
+7. **Every** readable PST item (any class) can be matched, because Graph lists message-like items Outlook classes differently (sharing invitations, recalls). Classes only decide what counts as mail in the inventory and in `only_in_pst`.
 
 ## Findings
 
 | code | severity | when | message must contain |
 |---|---|---|---|
 | `NOT_A_PST` | error | bad magic or unknown version | `not an Outlook data file` |
-| `PST_UNSUPPORTED` | error | ANSI PST | `ANSI` |
-| `PST_LOCKED` | error | file cannot be opened for reading | `Close Outlook` |
+| `PST_UNSUPPORTED` | error | ANSI, 4K-page or WIP-protected file | `ANSI`, `OST` or `Windows Information Protection` |
+| `PST_LOCKED` | error | sharing violation on open | `Close Outlook` |
+| `PST_NO_ACCESS` | error | access denied on open | `permission` |
+| `PST_LIMIT` | error | a work or memory limit stopped the scan | that the counts are incomplete |
 | `PST_DAMAGED` | error | header CRC bad, or one or more unreadable items | the number of unreadable items, and `scanpst` (Inbox Repair Tool) as the fix, run on a copy |
 | `MISSING_MAIL` | error | `-Mailbox` and missing > 0 | the count, and the oldest and newest missing date |
 | `CACHED_EXPORT_LIKELY` | warning | `-Mailbox`, missing > 0, and every missing message is older than the oldest mail item in the PST | `cached`, and the advice: in Outlook, Account Settings → change "Download email for the past" to All, wait for sync, export again |
@@ -117,18 +123,18 @@ OAuth 2.0 device code flow, with no app registration needed:
 Order: errors, warnings, info; within one severity, table order.
 
 **Verdict and exit code**, first rule that applies:
-1. any of `NOT_A_PST`, `PST_UNSUPPORTED`, `PST_LOCKED`, `PST_DAMAGED` → `action`, exit 2;
+1. any of `NOT_A_PST`, `PST_UNSUPPORTED`, `PST_LOCKED`, `PST_NO_ACCESS`, `PST_DAMAGED`, `PST_LIMIT` → `action`, exit 2;
 2. `MISSING_MAIL` → `missing`, exit 1;
 3. any warning → `check`, exit 1;
 4. otherwise `ok`, exit 0.
 
-With `NOT_A_PST`, `PST_UNSUPPORTED` or `PST_LOCKED` there is nothing to compare: skip sign-in, and print the report (or JSON) with `pst` holding only `path` and `size_bytes`, and `mailbox` null. With `PST_DAMAGED`, carry on with what could be read, including the comparison.
+With `NOT_A_PST`, `PST_UNSUPPORTED`, `PST_LOCKED` or `PST_NO_ACCESS` there is nothing to compare: skip sign-in, and print the report (or JSON) with `pst` holding only `path` and `size_bytes`, and `mailbox` null. With `PST_DAMAGED` or `PST_LIMIT`, carry on with what could be read, including the comparison.
 
 | exit | meaning |
 |---|---|
 | 0 | read fine; with `-Mailbox`, nothing missing |
 | 1 | read fine; mail is missing from the PST, or a warning |
-| 2 | the PST could not be read fully (`NOT_A_PST`, `PST_UNSUPPORTED`, `PST_LOCKED`, `PST_DAMAGED`) |
+| 2 | the PST could not be read fully (`NOT_A_PST`, `PST_UNSUPPORTED`, `PST_LOCKED`, `PST_NO_ACCESS`, `PST_DAMAGED`, `PST_LIMIT`) |
 | 3 | usage error (one `Error:` line on stderr, no stdout) |
 | 4 | sign-in or Graph failure (one `Error:` line on stderr, no stdout). Never print exception text or server error bodies. Fixed messages only: `sign-in was declined`, `sign-in code expired`, `Microsoft Graph refused the request (HTTP <code>)`, `cannot reach Microsoft`. |
 
@@ -182,6 +188,7 @@ Inbox               12   340   ...       4,210
 Inbox/Receipts       0     4   ...          88
 ...
 ```
+- Numbers use thousands separators (`12,345`). Sizes use the largest of B, KB, MB, GB that keeps the number at least 1, one decimal.
 - Year columns: only years that have items anywhere in the PST; `?` column for unknown dates when any exist. Columns fit 120 characters; with too many years, merge the oldest into `<YYYY` (older than).
 - With `-Mailbox`: a second table "Missing from the PST" with the same layout over mailbox folders, then up to 20 newest missing messages (date, folder, from, subject cut to fit), then counts for in PST / missing / arrived after export / only in PST.
 - Then findings, one per line: `[ERROR]`, `[WARN]`, `[INFO]`.

@@ -97,6 +97,7 @@ def sig(ib, bid):
 
 # ---------------------------------------------------------------- property types and helpers
 PT_I16, PT_I32, PT_BOOL, PT_I64, PT_TIME, PT_STR, PT_BIN = 0x2, 0x3, 0xB, 0x14, 0x40, 0x1F, 0x102
+PT_STR8 = 0x1E
 FIXED = {PT_I16: 2, PT_I32: 4, PT_BOOL: 1, PT_I64: 8, PT_TIME: 8}
 
 NT_HID, NT_INTERNAL, NT_FOLDER, NT_SEARCH_FOLDER, NT_MESSAGE = 0, 1, 2, 3, 4
@@ -118,6 +119,8 @@ def nid(index, ntype):
 def encode_value(ptype, value):
     if ptype == PT_STR:
         return value.encode("utf-16-le") if isinstance(value, str) else bytes(value)
+    if ptype == PT_STR8:
+        return value.encode("cp1252") if isinstance(value, str) else bytes(value)
     if ptype == PT_BIN:
         return bytes(value)
     if ptype == PT_I16:
@@ -462,11 +465,16 @@ CONT_COLS = [(0x001A, PT_STR), (0x0037, PT_STR), (0x0039, PT_TIME), (0x0042, PT_
 
 class Message:
     def __init__(self, subject, delivered=None, submitted=None, msg_id=None, cls="IPM.Note",
-                 sender_name="", sender_email="", size=1000, extra_props=None):
+                 sender_name="", sender_email="", size=1000, extra_props=None,
+                 str8=False, prefix_len=0, size_i8=False, delivered_raw=None):
         self.subject, self.delivered, self.submitted = subject, delivered, submitted
         self.msg_id, self.cls = msg_id, cls
         self.sender_name, self.sender_email, self.size = sender_name, sender_email, size
         self.extra_props = extra_props or []
+        self.str8 = str8                  # write class/subject/id as PT_STRING8
+        self.prefix_len = prefix_len      # store subject as U+0001 + chr(prefix_len) + subject (Outlook style)
+        self.size_i8 = size_i8            # write 0x0E08 as PT_I8 instead of PT_LONG
+        self.delivered_raw = delivered_raw  # raw FILETIME for 0x0E06 (model date stays None)
         self.nid = None
         self.corrupt = None       # 'crc' to damage this message's data block
 
@@ -578,19 +586,24 @@ class Pst:
             make_tc(assoc, [(0x001A, PT_STR), (0x3008, PT_TIME)], [])
             nodes[assoc.nid] = assoc
             for m in f.messages:
-                props = [(0x001A, PT_STR, m.cls), (0x0E07, PT_I32, 1), (0x0E08, PT_I32, m.size),
+                st = PT_STR8 if m.str8 else PT_STR
+                props = [(0x001A, st, m.cls), (0x0E07, PT_I32, 1),
+                         (0x0E08, PT_I64, m.size) if m.size_i8 else (0x0E08, PT_I32, m.size),
                          (0x0E17, PT_I32, 0), (0x300B, PT_BIN, struct.pack("<I", m.nid) * 4)]
                 t = m.delivered or m.submitted
                 if t:
                     props += [(0x3007, PT_TIME, t), (0x3008, PT_TIME, t)]
                 if m.subject is not None:
-                    props.append((0x0037, PT_STR, m.subject))
+                    subj = (chr(1) + chr(m.prefix_len) + m.subject) if m.prefix_len else m.subject
+                    props.append((0x0037, st, subj))
                 if m.delivered:
                     props.append((0x0E06, PT_TIME, m.delivered))
+                elif m.delivered_raw is not None:
+                    props.append((0x0E06, PT_TIME, m.delivered_raw))
                 if m.submitted:
                     props.append((0x0039, PT_TIME, m.submitted))
                 if m.msg_id:
-                    props.append((0x1035, PT_STR, m.msg_id))
+                    props.append((0x1035, st, m.msg_id))
                 if m.sender_name:
                     props.append((0x0C1A, PT_STR, m.sender_name))
                 if m.sender_email:
